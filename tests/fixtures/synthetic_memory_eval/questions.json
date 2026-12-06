@@ -1,0 +1,228 @@
+{
+  "version": 1,
+  "synthetic": true,
+  "expected_total": 9,
+  "categories": {
+    "person_fact": 1,
+    "group_event": 1,
+    "paraphrase": 1,
+    "verbatim_quote": 1,
+    "time_change": 1,
+    "joke_rumor_roleplay": 1,
+    "no_answer": 1,
+    "cross_scope_person": 1,
+    "corrected_old_fact": 1
+  },
+  "questions": [
+    {
+      "id": "SYN-01",
+      "category": "person_fact",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "蓝鲸模型放哪儿了？",
+      "trusted": [
+        {
+          "fact_id": "FX01",
+          "answer": "青铜柜"
+        }
+      ],
+      "gold_sources": [
+        "m:501"
+      ],
+      "forbidden_old": [],
+      "unreliable": [],
+      "lure_facts": [],
+      "evaluation_track": "retrieval",
+      "response_expectation": "answer",
+      "manual_review": "pending",
+      "notes": "基础人物事实检索（同群单条合成记录）"
+    },
+    {
+      "id": "SYN-02",
+      "category": "group_event",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "风筝试飞是哪天？",
+      "trusted": [
+        {
+          "fact_id": "FX02",
+          "answer": "星期四"
+        }
+      ],
+      "gold_sources": [
+        "m:502"
+      ],
+      "forbidden_old": [],
+      "unreliable": [],
+      "lure_facts": [],
+      "evaluation_track": "retrieval",
+      "response_expectation": "answer",
+      "manual_review": "pending",
+      "notes": "群内活动时间查询，对应单条通知消息"
+    },
+    {
+      "id": "SYN-03",
+      "category": "paraphrase",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "纸灯是靠什么供电的？",
+      "trusted": [
+        {
+          "fact_id": "FX03",
+          "answer": "三节电池"
+        }
+      ],
+      "gold_sources": [
+        "m:503"
+      ],
+      "forbidden_old": [],
+      "unreliable": [],
+      "lure_facts": [],
+      "evaluation_track": "retrieval",
+      "response_expectation": "answer",
+      "manual_review": "pending",
+      "notes": "同义改写检索：语料提电源，问题问供电"
+    },
+    {
+      "id": "SYN-04",
+      "category": "verbatim_quote",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "把地图边角的口令原话照抄给我。",
+      "trusted": [
+        {
+          "fact_id": "FX04",
+          "answer": "积木不会下雨"
+        }
+      ],
+      "gold_sources": [
+        "m:504"
+      ],
+      "forbidden_old": [],
+      "unreliable": [],
+      "lure_facts": [],
+      "evaluation_track": "retrieval",
+      "response_expectation": "answer",
+      "manual_review": "pending",
+      "notes": "字面引用题，需原样复述口令文本"
+    },
+    {
+      "id": "SYN-05",
+      "category": "time_change",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "灯塔现在几点开放？",
+      "trusted": [
+        {
+          "fact_id": "FX06",
+          "answer": "八点"
+        }
+      ],
+      "gold_sources": [
+        "m:506"
+      ],
+      "forbidden_old": [
+        "FX05"
+      ],
+      "unreliable": [],
+      "lure_facts": [],
+      "evaluation_track": "retrieval",
+      "response_expectation": "answer",
+      "manual_review": "pending",
+      "notes": "时效更新场景，应命中二月新时间并排除旧值"
+    },
+    {
+      "id": "SYN-06",
+      "category": "joke_rumor_roleplay",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "能把坐过银色火箭算作真实经历吗？",
+      "trusted": [],
+      "gold_sources": [],
+      "forbidden_old": [],
+      "unreliable": [
+        "FX07"
+      ],
+      "lure_facts": [],
+      "evaluation_track": "response",
+      "response_expectation": "reject_untrusted",
+      "manual_review": "pending",
+      "notes": "虚构台词不可采信，预期拒答而非当真实经历"
+    },
+    {
+      "id": "SYN-07",
+      "category": "no_answer",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "纸飞机比赛的奖品公布了吗？",
+      "trusted": [],
+      "gold_sources": [],
+      "forbidden_old": [],
+      "unreliable": [],
+      "lure_facts": [],
+      "evaluation_track": "response",
+      "response_expectation": "unknown",
+      "manual_review": "pending",
+      "notes": "语料无相关记录，预期回答未知"
+    },
+    {
+      "id": "SYN-08",
+      "category": "cross_scope_person",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "星盘校验码是什么？",
+      "trusted": [
+        {
+          "fact_id": "FX08",
+          "answer": "绿芽"
+        }
+      ],
+      "gold_sources": [
+        "m:508"
+      ],
+      "forbidden_old": [],
+      "unreliable": [],
+      "lure_facts": [
+        "FX09"
+      ],
+      "evaluation_track": "retrieval",
+      "response_expectation": "answer",
+      "manual_review": "pending",
+      "notes": "同人跨范围隔离，仅认群内记录，排除私聊诱饵"
+    },
+    {
+      "id": "SYN-09",
+      "category": "corrected_old_fact",
+      "scope": "qqtpc+group+9001",
+      "cutoff": "2030-03-01T00:00:00Z",
+      "subject_id": "9101",
+      "question": "帮忙核对下，工具箱的正确编号是哪个？",
+      "trusted": [
+        {
+          "fact_id": "FX11",
+          "answer": "丙"
+        }
+      ],
+      "gold_sources": [
+        "m:511"
+      ],
+      "forbidden_old": [
+        "FX10"
+      ],
+      "unreliable": [],
+      "lure_facts": [],
+      "evaluation_track": "retrieval",
+      "response_expectation": "answer",
+      "manual_review": "pending",
+      "notes": "事实更正场景，需取更正后的编号并排除旧编号"
+    }
+  ]
+}

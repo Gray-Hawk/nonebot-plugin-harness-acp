@@ -1,0 +1,33 @@
+# 统一用户名单与权限配置（user_lists.yaml）：白名单、黑名单、已知 bot 与管理员／主人身份。
+# 落位：<AGENT_PLUGIN_CUSTOM_DIR>/user_lists.yaml（未配置目录时落于 localstore 插件数据目录）。
+# 生效：启动时加载并支持管理员热重载；坏档完整校验失败时保留旧快照。
+# 格式：账号与群号仅允许数字、字母、下划线与横线，非法条目会被自动跳过。
+
+# 群聊静默黑名单：{群号: [用户id, ...]}，仅群聊生效，不影响私聊。
+# 名单内账号的消息不触发主动或显式回复，但仍照常入库并在活跃窗口上下文中可见。
+blacklist: {}
+
+# 已知机器人账号列表（裸用户 id，全局生效）。
+# 名单内账号的发言不钉群聊任务锚，并受 chat_config.yaml 的 reply_delay_for_bot_sec 延迟约束，仍可被正常回应。
+known_bots: []
+
+# 私聊主动推送白名单（裸用户 id，全局生效）：允许 Agent 通过 push_message 主动发送私聊的目标账号。
+# 与下方 allow_users（被动聊天白名单）语义独立，互不合并。
+# 不配置本键时默认回落为 admin_users 中的管理员账号；显式配置为 [] 表示禁止对任何人主动发私聊。按需取消注释填写。
+# private_allow: []
+
+# 私聊被动聊天白名单（复合 id 格式：<adapter>:<user_id>，如 onebotv11:10001）。
+# 仅当 chat_config.yaml 的 private_trigger 为 allowlist 时生效；同业务会话域协议（onebotv11／onebotv12／milky／icqq／qqtpc）自动互通。
+allow_users: []
+
+# 允许响应的群聊白名单（复合 id 格式：<adapter>:<group_id>，同平台协议互通匹配）；空列表 = 允许全部群聊。
+allow_groups: []
+
+# 管理员名单（复合 id 格式：<adapter>:<user_id>，同平台协议互通匹配），空列表默认拒绝所有管理操作。
+# 拥有配置重载、/clear、/delay、/resume、审批等高权限指令；热重载配置时先按旧名单鉴权，重载成功后再切换新名单。
+admin_users: []
+
+# 可选：从 admin_users 中单独区分“主人”身份的子集（复合 id 格式：<adapter>:<user_id>）。
+# 不配置本键时，所有 admin_users 均按主人身份标注；显式配置后，表内标注为主人、其余管理员标注为管理员。
+# 本键只影响提示词中的身份称呼标注，不改变命令权限判定（权限统一看 admin_users）。
+# master_users: []

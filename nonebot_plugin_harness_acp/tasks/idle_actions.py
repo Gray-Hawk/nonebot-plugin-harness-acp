@@ -1,0 +1,212 @@
+"""共享持久化会话状态的统一闲置扫描。"""
+from __future__ import annotations
+
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from nonebot import logger, require
+
+require('nonebot_plugin_apscheduler')
+from nonebot_plugin_apscheduler import scheduler
+
+from .. import mcp as _mcp
+from ..core.acp.candidate import CandidateRefusal
+from ..core.acp.rpc import ACPError
+from ..core.chat_config import ChatConfig, load_chat_config
+from ..core.acp_client import ACPClient, acp_client
+from ..core.inflight import make_inflight_key
+from ..core.prompt_builder import _current_time_str
+from ..core.session import SessionManager, session_manager
+
+SWEEP_SEC = 60
+FAIL_COOLDOWN_SEC = 300
+
+
+@dataclass(frozen=True)
+class IdleActionContext:
+    manager: SessionManager
+    cfg: ChatConfig
+    internal_id: str
+    components: tuple[str, bool, str, str | None]
+    session_key: str
+    last_activity: float
+    now: float
+    client: ACPClient
+
+    def is_current(self) -> bool:
+        return self.manager.is_idle_snapshot_current(self.internal_id, self.session_key, self.last_activity)
+
+
+@dataclass(frozen=True)
+class IdleActionSpec:
+    name: str
+    priority: int  # Smaller numbers run first.
+    interval: Callable[[ChatConfig], int | float]
+    is_due: Callable[[IdleActionContext], bool]
+    run: Callable[[IdleActionContext], Awaitable[bool]]
+    on_success: Callable[[IdleActionContext], None]
+
+    def is_enabled(self, cfg: ChatConfig) -> bool:
+        return self.interval(cfg) > 0
+
+
+@dataclass(frozen=True)
+class IdleActionRecord:
+    internal_id: str
+    action: str
+    components: tuple[str, bool, str, str | None]
+    session_key: str
+
+
+def _clear_due(ctx: IdleActionContext) -> bool:
+    _, private, user, group = ctx.components
+    return (ctx.now - ctx.last_activity > ctx.cfg.session_idle_reset_sec
+            and not ctx.manager.is_idle_paused(ctx.internal_id)
+            and not ctx.cfg.idle_reset_exempt(is_private=private, user_id=user, group_id=group))
+
+
+async def _clear(ctx: IdleActionContext) -> bool:
+    ctx.manager.clear_internal(ctx.internal_id, now=ctx.now)
+    if not await ctx.client.clear_acp_session(ctx.session_key, cancel=False):
+        logger.warning('[ACP 闲置] 已换代，旧 ACP 会话分离未确认。')
+    return True
+
+
+def _compress_due(ctx: IdleActionContext) -> bool:
+    return ctx.now - ctx.last_activity >= ctx.cfg.session_auto_compress_sec
+
+
+async def _compress(ctx: IdleActionContext) -> bool:
+    await ctx.client.idle_acp(session_key=ctx.session_key, action='compress', is_current=ctx.is_current)
+    return True
+
+
+def _disarm(ctx: IdleActionContext) -> None:
+    if ctx.is_current():
+        ctx.manager.disarm_idle(*ctx.components, now=ctx.now)
+
+
+def _keepalive_due(ctx: IdleActionContext) -> bool:
+    base = max(ctx.manager.keepalive_last(ctx.internal_id), ctx.last_activity)
+    return ctx.now - base >= ctx.cfg.session_cache_keepalive_sec
+
+
+async def _keepalive(ctx: IdleActionContext) -> bool:
+    await ctx.client.idle_acp(session_key=ctx.session_key, action='keepalive',
+                              reminder=f'当前时间：{_current_time_str()}', is_current=ctx.is_current)
+    return True
+
+
+def _mark_keepalive(ctx: IdleActionContext) -> None:
+    ctx.manager.mark_keepalive(ctx.internal_id, ctx.session_key, now=ctx.now)
+
+
+def _no_success_work(_ctx: IdleActionContext) -> None:
+    pass
+
+
+_BUILTINS = (
+    IdleActionSpec('clear', 100, lambda cfg: cfg.session_idle_reset_sec, _clear_due, _clear, _no_success_work),
+    IdleActionSpec('compress', 200, lambda cfg: cfg.session_auto_compress_sec, _compress_due, _compress, _disarm),
+    IdleActionSpec('keepalive', 300, lambda cfg: cfg.session_cache_keepalive_sec, _keepalive_due, _keepalive, _mark_keepalive),
+)
+
+
+class IdleActionScanner:
+    """每拍读取配置和会话快照，按优先级为每个会话最多执行一个动作。"""
+
+    def __init__(self, *, manager=None, config_loader=load_chat_config, now=time.time,
+                 inflight=None, active_sessions=None, client=None):
+        self._manager = manager if manager is not None else session_manager
+        self._config_loader = config_loader
+        self._now = now
+        self._inflight = inflight
+        self._active_sessions = active_sessions
+        self._client = client if client is not None else acp_client
+        self._actions = {spec.name: spec for spec in _BUILTINS}
+        self._fail_until: dict[tuple[str, str], float] = {}
+        self._sweeping = False
+
+    def register_action(self, spec: IdleActionSpec) -> None:
+        if spec.name in self._actions:
+            raise ValueError(f'Idle action already registered: {spec.name}')
+        self._actions[spec.name] = spec
+
+    def registered_actions(self) -> tuple[IdleActionSpec, ...]:
+        return tuple(sorted(self._actions.values(), key=lambda spec: (spec.priority, spec.name)))
+
+    def _blocked(self, comp, inflight) -> bool:
+        if inflight.is_inflight(make_inflight_key(*comp)):
+            return True
+        adapter, private, _, group = comp
+        sessions = self._active_sessions if self._active_sessions is not None else _mcp.active_sessions
+        return bool(not private and group and sessions is not None and sessions.lease_count(adapter, group))
+
+    async def _run_due(self, ctx, actions) -> IdleActionRecord | None:
+        for spec in actions:
+            key = (ctx.internal_id, spec.name)
+            if ctx.now < self._fail_until.get(key, 0):
+                continue
+            try:
+                if not spec.is_due(ctx):
+                    continue
+                ok = await spec.run(ctx)
+                if ok:
+                    spec.on_success(ctx)
+            except CandidateRefusal as exc:
+                logger.info(f'[ACP 闲置] {spec.name} 未完成：{exc}')
+                ok = False
+            except ACPError as exc:
+                logger.warning(f'[ACP 闲置] {spec.name} 未完成：{type(exc).__name__}（code={getattr(exc, "code", None)}）')
+                ok = False
+            except Exception as exc:  # Isolate a failed extension from other sessions.
+                logger.warning(f'[ACP 闲置] {spec.name} 失败：{type(exc).__name__}')
+                ok = False
+            if not ok:
+                self._fail_until[key] = ctx.now + FAIL_COOLDOWN_SEC
+            return IdleActionRecord(ctx.internal_id, spec.name, ctx.components, ctx.session_key)
+        return None
+
+    async def sweep(self, now: float | None = None) -> list[IdleActionRecord]:
+        inflight = self._inflight if self._inflight is not None else _mcp.inflight
+        if inflight is None or self._sweeping:
+            return []
+        self._sweeping = True
+        try:
+            now = self._now() if now is None else now
+            self._fail_until = {key: until for key, until in self._fail_until.items() if until > now}
+            cfg = self._config_loader()
+            actions = []
+            for spec in self.registered_actions():
+                try:
+                    if spec.is_enabled(cfg):
+                        actions.append(spec)
+                except Exception as exc:
+                    logger.warning(f'[ACP 闲置] {spec.name} 无法启用：{type(exc).__name__}')
+            if not actions:
+                return []
+            done = []
+            for internal, comp, key, last in self._manager.idle_snapshot():
+                ctx = IdleActionContext(self._manager, cfg, internal, comp, key, last, now, self._client)
+                # Earlier actions in this sweep may have yielded to user turns.
+                if not ctx.is_current() or self._blocked(comp, inflight):
+                    continue
+                if record := await self._run_due(ctx, actions):
+                    done.append(record)
+            return done
+        finally:
+            self._sweeping = False
+
+
+idle_action_scanner = IdleActionScanner()
+
+
+def register_idle_actions() -> None:
+    """无论初始配置是否开启，都注册唯一的 60 秒扫描；每拍读取重载后的快照。"""
+    scheduler.add_job(idle_action_scanner.sweep, 'interval', seconds=SWEEP_SEC,
+                      id='acp_idle_actions', replace_existing=True, max_instances=1)
+    cfg = load_chat_config()
+    enabled = ', '.join(f'{spec.name}={spec.interval(cfg)}s' for spec in idle_action_scanner.registered_actions()
+                        if spec.is_enabled(cfg))
+    logger.info(f'[ACP] 统一闲置扫描已注册，每 {SWEEP_SEC} 秒检查（{enabled or "全部关闭"}）。')

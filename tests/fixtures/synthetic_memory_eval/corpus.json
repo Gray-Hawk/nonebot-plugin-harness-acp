@@ -1,0 +1,361 @@
+{
+  "version": 1,
+  "synthetic": true,
+  "notice": "从零编写的虚构样本，仅供测试，不用于性能评估或上线结论。",
+  "messages": [
+    {
+      "message_id": "m:501",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "蓝鲸模型放青铜柜里了。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:502",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "提醒下，风筝试飞定在星期四。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:503",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "纸灯电源用的是三节电池。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:504",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "地图边角那句口令是“积木不会下雨”。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:505",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "灯塔开放时间原先定在七点。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:506",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-02-01T00:00:00Z",
+      "text": "通知一声，二月起灯塔开放时间改成八点了。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:507",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "这是段戏剧台词：戏里玩偶自称坐过银色火箭。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:508",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "星盘校验码是绿芽，别记错了，星盘校验码是绿芽。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:509",
+      "scope": "qqtpc+private+9101",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "你问星盘校验码是什么？私聊这边星盘校验码是蓝松。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:510",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-01-01T00:00:00Z",
+      "text": "工具箱之前登记的编号是甲。",
+      "synthetic": true
+    },
+    {
+      "message_id": "m:511",
+      "scope": "qqtpc+group+9001",
+      "speaker_id": "9101",
+      "speaker_name": "合成角色",
+      "ts": "2030-02-01T00:00:00Z",
+      "text": "更正一下，工具箱编号改成丙了。",
+      "synthetic": true
+    }
+  ],
+  "facts": [
+    {
+      "fact_id": "FX01",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "蓝鲸模型放青铜柜里了。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:501",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "蓝鲸模型放青铜柜里了。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX02",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "提醒下，风筝试飞定在星期四。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:502",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "提醒下，风筝试飞定在星期四。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX03",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "纸灯电源用的是三节电池。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:503",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "纸灯电源用的是三节电池。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX04",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "地图边角那句口令是“积木不会下雨”。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:504",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "地图边角那句口令是“积木不会下雨”。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX05",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "灯塔开放时间原先定在七点。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": "2030-02-01T00:00:00Z",
+      "superseded_by": "FX06",
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:505",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "灯塔开放时间原先定在七点。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX06",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "通知一声，二月起灯塔开放时间改成八点了。",
+      "valid_from": "2030-02-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:506",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-02-01T00:00:00Z",
+          "quoted_text": "通知一声，二月起灯塔开放时间改成八点了。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX07",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "这是段戏剧台词：戏里玩偶自称坐过银色火箭。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:507",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "这是段戏剧台词：戏里玩偶自称坐过银色火箭。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX08",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "星盘校验码是绿芽，别记错了，星盘校验码是绿芽。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:508",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "星盘校验码是绿芽，别记错了，星盘校验码是绿芽。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX09",
+      "scope": "qqtpc+private+9101",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "你问星盘校验码是什么？私聊这边星盘校验码是蓝松。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:509",
+          "scope": "qqtpc+private+9101",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "你问星盘校验码是什么？私聊这边星盘校验码是蓝松。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX10",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "工具箱之前登记的编号是甲。",
+      "valid_from": "2030-01-01T00:00:00Z",
+      "valid_to": "2030-02-01T00:00:00Z",
+      "superseded_by": "FX11",
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:510",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-01-01T00:00:00Z",
+          "quoted_text": "工具箱之前登记的编号是甲。"
+        }
+      ]
+    },
+    {
+      "fact_id": "FX11",
+      "scope": "qqtpc+group+9001",
+      "subject_id": "9101",
+      "subject_name": "合成角色",
+      "kind": "person",
+      "status": "active",
+      "text": "更正一下，工具箱编号改成丙了。",
+      "valid_from": "2030-02-01T00:00:00Z",
+      "valid_to": null,
+      "superseded_by": null,
+      "confidence": 0.9,
+      "synthetic": true,
+      "sources": [
+        {
+          "message_id": "m:511",
+          "scope": "qqtpc+group+9001",
+          "speaker_id": "9101",
+          "ts": "2030-02-01T00:00:00Z",
+          "quoted_text": "更正一下，工具箱编号改成丙了。"
+        }
+      ]
+    }
+  ]
+}

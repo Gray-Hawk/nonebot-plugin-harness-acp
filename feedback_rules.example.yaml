@@ -1,0 +1,28 @@
+# 出站回复反馈与续跑规则（feedback_rules.yaml）。
+# 落位：复制到 <AGENT_PLUGIN_CUSTOM_DIR>/feedback_rules.yaml（未配置目录时落于 localstore 插件数据目录）。
+# 生效：每次回复投递后现读文件评估，保存即生效、无需重启；缺档或坏档时自动回退下方内置规则。
+#
+# 匹配条件（三选一）：
+#   - pattern：正则表达式匹配。
+#   - keywords：关键词列表匹配，可配 position（full = 全文，head = 开头，tail = 结尾）。
+#   - match: envelope_json：检测非代码块 JSON 之外误输出的引号字段键（用于防协议信封泄漏）。
+#
+# 作用域与动作：
+#   - where：匹配范围，reply = 仅本次实际发出的回复，all = 包含全部回复分段；规则不会拦截或阻断当前消息发出。
+#   - action: note：往该会话下一轮动态上下文队列追加一条纠错提示（note 字段），cooldown_sec 默认 86400 秒。
+#   - action: relay：可选动作，仅在已协商标准 ACP 父会话且消息实际送达后触发一次自动续跑，可用 prompt 覆盖续跑词。
+version: 2
+rules:
+  - name: doc-quote
+    pattern: "[「」]"
+    where: all
+    action: note
+    note: "群聊要求全角标点，你上一轮的消息里出现了直角引号「」，双引号请用“”。"
+    cooldown_sec: 86400
+
+  # 示例：回复末尾含“正在处理”时自动发起一轮续跑
+  # - name: continue-after-receipt
+  #   keywords: ["正在处理"]
+  #   position: tail
+  #   where: reply
+  #   action: relay

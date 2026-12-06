@@ -1,0 +1,397 @@
+"""Opt-in production host adapter. ACP observation and NB delivery are separate.
+
+Only a matched completion may publish a local delivery, which is never an HTTP
+execution identity. No replay of uncertain admissions and no fallback to HTTP.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from functools import partial
+import json
+import sqlite3
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from nonebot import logger
+
+from ...config import COMPAT_FIELDS
+from ...memory.recall import BLOCK_HEADER
+from .. import control_intent
+from ..chat_result import ChatResult
+from ..media_whitelist import inline_local_media_images
+from ..response_media import extract_response_media
+from ..inflight import make_inflight_key
+from ..delivery_ledger import DeliveryLedger, StaleGenerationError, make_scope_key
+from ..delivery_plan import build_batch_plan, build_single_plan, units_from_decisions
+from ..message_context import render_message_context_head
+from ..reply_sections import MAX_BODY_CHARS, TextUnitsError, decisions_from_text
+from ..session import session_manager
+from .candidate import Candidate, CandidateDuplicate, CandidateFailed, CandidateInterrupted, CandidateRefusal, redact_acp_text
+from .rpc import ACPError, ACPRequestError
+from .v2 import V2Client
+
+
+@dataclass
+class _Request:
+    control_key: tuple[str, str] | None
+    before_control: list[dict] = field(default_factory=list)
+    starts: dict = field(default_factory=dict)
+    ready: control_intent.ControlQueue = field(default_factory=control_intent.ControlQueue)
+    invalid_text: bool = False
+
+
+def _accept_control_receipt(request, prefix, result):
+    key = request.control_key
+    domain, route = key
+    scope, target_id = route.split(':', 1)
+    if (result.get('ok') is not True or result.get('registered') is not True
+            or result.get('scope') != scope or result.get('target_id') != target_id
+            or result.get('domain') != domain or result.get('error') is not None):
+        return
+    if type(result.get('pending')) is not int or result['pending'] != 1:
+        return
+    fields = result.get('fields')
+    values = result.get('control')
+    if (not isinstance(values, dict) or not values
+            or not all(isinstance(name, str) and type(value) in (str, bool)
+                       for name, value in values.items())
+            or not isinstance(fields, list) or not all(isinstance(name, str) for name in fields)
+            or sorted(values) != sorted(fields)):
+        return
+    # The matched execution's MCP receipt is the only source of values.
+    # Do not rehydrate it from tool arguments or a conversation registry.
+    try:
+        ctl = control_intent.build_control(**values)
+    except (TypeError, ValueError):
+        return
+    if ctl != values:
+        return
+    if not _same_prefix(request.before_control, prefix):
+        request.invalid_text = True
+        return
+    for decision in prefix[len(request.before_control):]:
+        control_intent.bind_control(decision, key, queue=request.ready)
+        request.before_control.append(decision)
+    request.ready.register(key, ctl)
+
+
+def _same_prefix(prefix, decisions):
+    return len(prefix) <= len(decisions) and all(
+        old['body'] == new['body'] for old, new in zip(prefix, decisions)
+    )
+
+
+def _standard_control_result(event):
+    if 'rawOutput' in event:
+        return event['rawOutput']
+    content = event.get('content')
+    if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
+        return None
+    block = content[0].get('content')
+    if content[0].get('type') != 'content' or not isinstance(block, dict) or block.get('type') != 'text':
+        return None
+    try:
+        return json.loads(block['text'])
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def _local_standard_mcp(config):
+    if not config.agent_mcp_enabled:
+        return None
+    loopback = {'localhost', '127.0.0.1', '::1'}
+    # Off-host installations supply MCP to their Agent separately. Do not
+    # advertise a route that would point to another host's loopback.
+    if (config.agent_mcp_host not in loopback or config.agent_acp_backend == 'standard'
+            and urlsplit(config.agent_acp_url).hostname not in loopback):
+        return None
+    host = '[::1]' if config.agent_mcp_host == '::1' else config.agent_mcp_host
+    endpoint = {'type': 'http', 'name': 'nonebot', 'url': f'http://{host}:{config.agent_mcp_port}/mcp'}
+    return endpoint
+
+
+def _text_only_content(content):
+    if not isinstance(content, list) or not any(part.get('type') == 'image_url' for part in content):
+        return content
+    # Ingress already supplies semantic image/sticker text; frame captions only describe inline bytes.
+    parts = [part for part in content if part.get('type') != 'image_url' and not part.get('image_frame')]
+    if not any(part.get('type') == 'text' and part.get('text', '').strip() for part in parts):
+        parts.append({'type': 'text', 'text': '[图片]'})
+    return parts
+
+
+class ProductionHost:
+    def __init__(self, config):
+        self.backend = config.agent_acp_backend
+        bearer = config.agent_acp_bearer.get_secret_value()
+        self._log_secrets = tuple(value for value in (bearer, *(v.get_secret_value() for v in config.agent_acp_env.values())) if value)
+        options = {}
+        mcp_server = _local_standard_mcp(config)
+        if self.backend == 'standard_stdio':
+            from .adapters.standard_stdio import connection_factory
+            options['standard_connect'] = connection_factory(
+                config.agent_acp_argv, config.agent_acp_cwd,
+                {k: v.get_secret_value() for k, v in config.agent_acp_env.items()},
+                elicitation_form=config.agent_acp_elicitation_form, mcp_server=mcp_server,
+            )
+        elif self.backend == 'standard' and (config.agent_acp_elicitation_form or mcp_server is not None):
+            options['standard_connect'] = partial(V2Client.connect, elicitation_form=config.agent_acp_elicitation_form,
+                                                  mcp_server=mcp_server)
+        self.candidate = Candidate(config.agent_acp_url, config.agent_acp_cwd,
+                                   config.agent_api_timeout, bearer, **options)
+        self.mcp_server = mcp_server
+        self.compat_mode = config.compat_mode
+        self.compat_include = frozenset(config.compat_include)
+        self._warned_no_system_prompt = False
+
+    async def close(self):
+        await self.candidate.close()
+
+    async def health_check(self):
+        try:
+            client = await self.candidate._connection()
+            return getattr(client, 'supports_sessions', client.supports_resume)
+        except ACPError:
+            return False
+
+    def respond(self, run_id, request_id, choice):
+        return self.candidate.respond(run_id, request_id, choice)
+
+    async def cancel_current(self, session_key):
+        return await self.candidate.cancel_current(session_key)
+
+    async def chat(self, *, tracker: DeliveryLedger | None, session_key, content, prompt_blocks,
+                   scope, approval_callback, activity_callback, project_policy=False,
+                   memory_block='', memory_ingest=False, native_command=None,
+                   turn_context=None, relay_parent=None):
+        def refusal(reason, user_notice=''):
+            logger.warning(f'[ACP] turn refused: {reason}')
+            return ChatResult(raw_text='', parse_failed=True, parse_failed_reason=reason, is_local_refusal=True,
+                              user_notice=user_notice)
+
+        def stale():
+            return ChatResult(raw_text='', is_stale_generation=True, is_local_refusal=True,
+                              structured={'should_reply': False} if scope['expect_structured'] else None)
+
+        if not prompt_blocks and not native_command:
+            return refusal('missing ACP production prompt projection')
+        if tracker is None or not scope['bot_self_id']:
+            return refusal('missing durable delivery route')
+
+        idem = f'acp-{uuid4().hex}'
+        run_id = f'acp-delivery-{uuid4().hex}'
+        scope_key = make_scope_key(scope['adapter'], scope['is_private'], scope['user_id'], scope['group_id'])
+        parent_sid = None
+        parent_wire = None
+        if relay_parent is not None:
+            parent = tracker.get_delivery(relay_parent)
+            if (parent is None or parent['transport'] != 'standard' or parent['scope_key'] != scope_key
+                    or parent['session_key'] != session_key or parent['delivery_generation'] != scope['delivery_generation']
+                    or not tracker.is_delivery_current(relay_parent)):
+                return refusal('ACP relay parent no longer owns the delivery route')
+            parent_sid = parent['session_id']
+            parent_wire = self.candidate.attached_peer(session_key, parent_sid) if parent_sid else None
+            if parent_wire is None:
+                return refusal('ACP relay parent is not attached and idle')
+        try:
+            tracker.register_intent(
+                delivery_id=run_id, idempotency_key=idem, scope_key=scope_key, session_key=session_key,
+                delivery_generation=scope['delivery_generation'] or 0, source_event_id=scope['source_event_id'],
+                transport='standard',
+            )
+        except StaleGenerationError:
+            return stale()
+        except (sqlite3.Error, ValueError):
+            return refusal('ACP delivery intent could not be persisted')
+
+        def settle_intent(state):
+            try:
+                tracker.settle_intent(run_id, state)
+            except sqlite3.Error:
+                logger.warning('[ACP] could not settle local observation; no HTTP recovery will run')
+
+        request = _Request(None)
+        control_key = None
+        published = False
+        unobserved_state = 'unpublished'
+        observation = None
+        foreground = None
+        explicit_content = False
+
+        def observe(sid, terminal, receipt, matched):
+            nonlocal observation, foreground
+            foreground = matched
+            observation = dict(session_id=sid, admission_id=None, prompt_id=receipt, execution_generation=None)
+
+        try:
+            wire = parent_wire or (None if native_command else await self.candidate._connection())
+            if wire is not None and not wire.supports_images:
+                content = _text_only_content(content)
+            explicit_content = bool(native_command) or getattr(wire, 'plain_content', False)
+            basic_standard = explicit_content or not wire.supports_system_prompt
+            standard_control = (isinstance(wire, V2Client) and self.mcp_server is not None
+                                and scope['expect_structured'])
+            if standard_control:
+                control_key = request.control_key = make_inflight_key(
+                    scope['adapter'], scope['is_private'], scope['user_id'], scope['group_id'])
+            if basic_standard:
+                prompt_blocks = ''
+                if not native_command and not wire.supports_system_prompt and not self._warned_no_system_prompt:
+                    self._warned_no_system_prompt = True
+                    logger.warning('[ACP] peer lacks systemPrompt; sending chat route as standard text without system policy')
+            elif project_policy:
+                guidance = ('\n\n【ACP 系统续跑】回执发送后需要继续时，先用 submit_control 登记 not_final。'
+                            if standard_control else
+                            '\n\n【当前 ACP 接入限制】不要设置 not_final；请在本轮完成任务或说明原因。')
+                last = prompt_blocks[-1]
+                prompt_blocks = [*prompt_blocks[:-1], {**last, 'text': last['text'] + guidance}]
+
+            def on_standard_tool(sid, foreground, event):
+                tool_id = (sid, event['toolCallId'])
+                status = event.get('status')
+                if status == 'in_progress' and control_intent.is_control_tool_payload(
+                        {'tool': event.get('name', event.get('title'))}):
+                    try:
+                        request.starts.setdefault(tool_id, (foreground, decisions_from_text(
+                            '\n'.join(foreground.text_messages()))))
+                    except TextUnitsError:
+                        request.invalid_text = True
+                elif status in ('completed', 'failed', 'cancelled'):
+                    start = request.starts.pop(tool_id, None)
+                    if start is not None and start[0] is foreground and status == 'completed':
+                        result = _standard_control_result(event)
+                        if isinstance(result, dict):
+                            _accept_control_receipt(request, start[1], result)
+
+            dynamic = {}
+            if not native_command:
+                sections = []
+                if not wire.supports_system_prompt:
+                    sections.append(render_message_context_head(adapter=scope['adapter'], is_private=scope['is_private'],
+                                                                 user_id=scope['user_id'], group_id=scope['group_id']))
+                turn_context = turn_context or {}
+                dynamic = {key: value for key in COMPAT_FIELDS if (value := turn_context.get(key))}
+                # Version 1 peers validate an exact four-field allowlist. Carry
+                # current system context inside the existing taskNotes string.
+                system_context = '\n\n'.join(turn_context[key].strip() for key in
+                    ('requestClock', 'contextNotices', 'closingReminder') if turn_context.get(key))
+                if isinstance(memory_block, str) and (memory_text := memory_block.strip()):
+                    dynamic['memory'] = (memory_text if memory_text.partition('\n')[0] == BLOCK_HEADER else
+                                         f'{BLOCK_HEADER}\n{memory_text}')
+                if self.compat_mode or not getattr(wire, 'supports_turn_context', False):
+                    labels = {'recentReferences': '【近期引用与媒体索引】', 'taskNotes': '【NB 便签】', 'pinnedTasks': '【任务锚】'}
+                    sections.extend(f'{labels[key]}\n{dynamic[key]}' if key in labels else dynamic[key]
+                                    for key in COMPAT_FIELDS if key in self.compat_include and key in dynamic)
+                    if system_context:
+                        sections.append(f'【本轮系统上下文，非真人发言】\n{system_context}')
+                    dynamic = {}
+                elif system_context:
+                    dynamic['taskNotes'] = '\n\n'.join(filter(None, (dynamic.get('taskNotes'), system_context)))
+                if sections:
+                    if isinstance(content, str):
+                        content = [{'type': 'text', 'text': content}]
+                    # Preserve the human block and separate adjacent text in downstream renderers.
+                    if isinstance(content, list) and content:
+                        content = [*content, *({'type': 'text', 'text': f'\n\n{text}\n\n'} for text in sections)]
+            def issue_mcp():
+                route = (scope['adapter'], scope['is_private'], scope['user_id'], scope['group_id'])
+                return session_manager.issue_acp_mcp(session_key, route, scope['delivery_generation'] or 0,
+                                                     scope['bot_self_id'])
+
+            raw, images = await self.candidate.chat(
+                session_key=session_key, content=content, system_prompt=prompt_blocks,
+                idempotency_key=idem, approval_callback=approval_callback, activity_callback=activity_callback,
+                on_completed=observe,
+                recover_compactions=memory_ingest,
+                **({'turn_context': dynamic} if dynamic else {}),
+                **({'issue_mcp': issue_mcp} if self.mcp_server is not None else {}),
+                **({'on_tool': on_standard_tool} if standard_control else {}),
+                **({'native_command': native_command} if native_command else {}),
+                **({'parent_session': parent_sid} if parent_sid else {}),
+            )
+            if images and not explicit_content:
+                # Do not accept body-only delivery when the terminal is multimodal.
+                unobserved_state = 'failed'
+                return ChatResult(raw_text='', parse_failed=True, parse_failed_reason='acp_binary_output_unsupported')
+            plan, components = None, ()
+            if scope['expect_structured']:
+                section_text = ('\n'.join(foreground.text_messages())
+                                if (standard_control or native_command) and foreground is not None else raw)
+                sectioned = (not basic_standard or (standard_control or native_command)
+                             and section_text.lstrip('\r\n').startswith(('§\n', '§\r\n')))
+                if not sectioned:
+                    # A bare reply is a single body; do not interpret internal § signs.
+                    body = raw.strip()
+                    if len(body) > MAX_BODY_CHARS:
+                        raise TextUnitsError('body_too_large')
+                    decisions = [{'body': body, 'should_reply': True}] if body or images else []
+                else:
+                    decisions = decisions_from_text(section_text)
+                if explicit_content:
+                    if decisions:
+                        decisions[0]['_acp_content'] = images
+                if request.invalid_text or not _same_prefix(request.before_control, decisions):
+                    unobserved_state = 'failed'
+                    return ChatResult(raw_text='', parse_failed=True, parse_failed_reason='acp_control_boundary_changed')
+                for index, old in enumerate(request.before_control):
+                    decisions[index] = old
+                for decision in decisions[len(request.before_control):]:
+                    if control_key is not None:
+                        control_intent.bind_control(decision, control_key, queue=request.ready)
+                    else:
+                        decision['_control_bound'] = True
+                for decision in decisions:
+                    decision['reply_to'] = control_intent.control_value(decision, 'reply_to')
+                pairs = units_from_decisions(decisions)
+                if pairs:
+                    plan, components = build_batch_plan([unit for _, unit in pairs])
+                result = ChatResult(raw_text=raw, terminal_decisions=decisions,
+                                    structured=decisions[0] if decisions else {'should_reply': False})
+            else:
+                cleaned, media, files = ((raw, images, []) if explicit_content else
+                                         extract_response_media(inline_local_media_images(raw)))
+                result = ChatResult(raw_text=cleaned, media_urls=media, file_paths=files)
+                if cleaned or media or files:
+                    plan, components = build_single_plan(cleaned, media, files)
+            if observation is None:
+                return refusal('ACP completion did not carry an execution observation')
+            tracker.publish_delivery(delivery_id=run_id, plan=plan, components=components, **observation)
+            published = True
+            result.run_id = run_id
+            current_wire = self.candidate._client
+            if memory_ingest and current_wire is not None:
+                sid = observation['session_id']
+                if completed := getattr(current_wire, 'completed_compactions', None):
+                    from ...memory.acp_sources import compaction_rows
+                    result.acp_memory_sources = tuple(compaction_rows(sid, cid, text) for cid, text in completed(sid))
+            return result
+        except CandidateRefusal as exc:
+            return refusal(str(exc), str(exc) if explicit_content else '')
+        except CandidateDuplicate:
+            return ChatResult(raw_text='', is_interrupted=True, parse_failed=True)
+        except CandidateInterrupted:
+            unobserved_state = 'cancelled'
+            return ChatResult(raw_text='', is_interrupted=True, parse_failed=True)
+        except StaleGenerationError:
+            return stale()
+        except TextUnitsError as exc:
+            unobserved_state = 'failed'
+            return ChatResult(raw_text='', parse_failed=True, parse_failed_reason=f'text_{exc.reason}')
+        except ACPRequestError as exc:
+            reason = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())[:240]
+            logger.warning(f'[ACP] turn rejected (code={exc.code}): {reason}; no fallback or replay')
+            if native_command:
+                return refusal('ACP native command rejected', f'ACP 命令被对端拒绝（{exc.code}）：{reason}')
+            return ChatResult(raw_text='', parse_failed=True, is_transport_error=True)
+        except (ACPError, sqlite3.Error, ValueError, OSError) as exc:
+            if native_command and isinstance(exc, CandidateFailed):
+                # Surface committed command diagnostics without marking the operation successful.
+                unobserved_state = 'failed'
+                return ChatResult(raw_text='', parse_failed=True, user_notice=exc.output.strip()[:MAX_BODY_CHARS])
+            code = getattr(exc, 'code', None)
+            reason = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())[:240]
+            logger.warning(f'[ACP] turn failed ({type(exc).__name__}, code={code}): {reason}; no fallback or replay')
+            return ChatResult(raw_text='', parse_failed=True, is_transport_error=True)
+        finally:
+            if not published:
+                settle_intent(unobserved_state)

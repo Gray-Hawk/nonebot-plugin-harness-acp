@@ -1,0 +1,181 @@
+"""Build and validate live NB delivery plans without reconstructing persisted output."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from nonebot import logger
+
+from .outbound import DeliveryContext
+
+
+class TerminalPlanError(RuntimeError):
+    """终态批量计划未落库：本轮零发送，不得回落 legacy。"""
+
+
+def _sha256_json(value) -> str:
+    canonical = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _file_plan_entry(raw: str) -> dict:
+    """有序文件计划：路径、文件名、大小与内容哈希（取不到时显式 None）。"""
+    entry = {"path": str(raw), "name": Path(raw).name, "size": None, "sha256": None}
+    try:
+        data = Path(raw).read_bytes()
+        entry["size"] = len(data)
+        entry["sha256"] = hashlib.sha256(data).hexdigest()
+    except OSError:
+        pass
+    return entry
+
+
+def _text_unit(text: str) -> dict | None:
+    """纯正文 output(旧接口／散文) → unit；空内容返回 None。"""
+    from .response_media import extract_response_media
+    from .reply_sections import TEXT_UNIT_KIND
+
+    cleaned, media_urls, file_paths = extract_response_media(text)
+    if not cleaned and not media_urls and not file_paths:
+        return None
+    return {
+        "body": cleaned,
+        # 轻量分类：当前只有正文；未来工具显示复用同一条发送入口，不另起通道。
+        "kind": TEXT_UNIT_KIND,
+        "media_urls": list(media_urls),
+        "file_paths": list(file_paths),
+        # 空 reply_to 统一用 ""，保证同一次投递计划的序列化口径一致。
+        "reply_to": "",
+    }
+
+
+def _decision_unit(decision) -> dict | None:
+    """单份结构化终态 → unit；静默／空 body／无内容返回 None。
+
+    统一过滤与空字段口径。
+    """
+    if not isinstance(decision, dict) or not decision.get("should_reply"):
+        return None
+    body = str(decision.get("body") or "").strip()
+    if '_acp_content' in decision:
+        from .reply_sections import TEXT_UNIT_KIND
+        media = list(decision['_acp_content'])
+        unit = {"body": body, "kind": TEXT_UNIT_KIND, "media_urls": media, "file_paths": []} if body or media else None
+    else:
+        unit = _text_unit(body)
+    if unit is None:
+        return None
+    unit["reply_to"] = str(decision.get("reply_to") or "")
+    return unit
+
+
+def units_from_decisions(decisions) -> list[tuple[dict, dict]]:
+    """有序 ``(decision, unit)``：保留决策身份，handler 控制副作用按份对齐。"""
+    pairs: list[tuple[dict, dict]] = []
+    for decision in decisions or ():
+        unit = _decision_unit(decision)
+        if unit is not None:
+            pairs.append((decision, unit))
+    return pairs
+
+
+def build_batch_plan(units: list[dict]) -> tuple[dict, list[dict]]:
+    """(plan, components)：计划和组件由当前完整终态决定。
+
+    units 每项：body / media_urls / file_paths / reply_to（均已清洗，不含附件回执）。
+    """
+    plan_units: list[dict] = []
+    components: list[dict] = []
+    for unit in units:
+        entry, entry_components = _unit_plan_entry(unit, len(plan_units))
+        plan_units.append(entry)
+        components.extend(entry_components)
+    return {"batch": True, "units": plan_units}, components
+
+
+def build_single_plan(cleaned_text, media_urls, file_paths, *, reply_to=None,
+                      reply_qq_message_id=None, reply_at_user_id=None):
+    """Plan one non-section reply before calling the platform."""
+    plan = {
+        'cleaned_text': cleaned_text,
+        'media_urls': [str(url) for url in (media_urls or ())],
+        'files': [_file_plan_entry(path) for path in (file_paths or ())],
+        'reply_to': reply_to,
+        'reply_qq_message_id': str(reply_qq_message_id) if reply_qq_message_id is not None else None,
+        'reply_at_user_id': str(reply_at_user_id) if reply_at_user_id is not None else None,
+    }
+    primary_keys = ('cleaned_text', 'media_urls', 'reply_qq_message_id', 'reply_at_user_id')
+    components = [
+        dict(component_id='primary', kind='primary',
+             payload_sha256=_sha256_json({key: plan[key] for key in primary_keys})),
+        dict(component_id='history', kind='history', payload_sha256=_sha256_json({'cleaned_text': cleaned_text})),
+    ]
+    components.extend(dict(component_id=f'file:{i}', kind='file', payload_sha256=_sha256_json(entry))
+                      for i, entry in enumerate(plan['files']))
+    return plan, components
+
+
+def _context(tracker, run_id, component_id='primary'):
+    return DeliveryContext(tracker=tracker, run_id=run_id, component_id=component_id,
+                           generation_guard=lambda: tracker.is_delivery_current(run_id))
+
+
+def _validate_observed_plan(tracker, run_id, plan):
+    row = tracker.get_delivery(run_id) if tracker is not None and run_id else None
+    canonical = json.dumps(plan, sort_keys=True, ensure_ascii=False)
+    if row is None or row['expected_state'] not in ('ready', 'terminal') or row['plan_json'] != canonical:
+        raise TerminalPlanError('Outbound payload does not match the observed delivery plan')
+
+
+def observed_batch_contexts(*, tracker, run_id, units):
+    plan, _ = build_batch_plan(units)
+    _validate_observed_plan(tracker, run_id, plan)
+    return [_context(tracker, run_id, entry['component_id']) for entry in plan['units']]
+
+
+def settle_expected(*, tracker, run_id, expected_state, reason=None):
+    """Close a local intent instead of initiating any platform send."""
+    if tracker is None or not run_id:
+        return
+    try:
+        tracker.set_expected_state(run_id, expected_state, cancel_reason=reason)
+    except Exception as exc:
+        logger.warning(f'[delivery] Could not settle id={run_id} ({expected_state}/{reason}): {exc}')
+
+
+def _unit_plan_entry(unit: dict, index: int) -> tuple[dict, list[dict]]:
+    """单份 unit → (plan unit, 该份的 primary/history/file 组件)。"""
+    files = [_file_plan_entry(path) for path in unit.get("file_paths") or ()]
+    media_urls = [str(url) for url in unit.get("media_urls") or ()]
+    entry = {
+        "component_id": f"primary:{index}",
+        "history_component_id": f"history:{index}",
+        "cleaned_text": unit.get("body") or "",
+        "media_urls": media_urls,
+        "files": files,
+        "reply_to": str(unit.get("reply_to") or ""),
+    }
+    components = [
+        {
+            "component_id": f"primary:{index}",
+            "kind": "primary",
+            "payload_sha256": _sha256_json({
+                "cleaned_text": entry["cleaned_text"],
+                "media_urls": media_urls,
+                "reply_to": entry["reply_to"],
+            }),
+        },
+        {
+            "component_id": f"history:{index}",
+            "kind": "history",
+            "payload_sha256": _sha256_json({"cleaned_text": entry["cleaned_text"]}),
+        },
+    ]
+    for file_index, file_entry in enumerate(files):
+        components.append({
+            "component_id": f"file:{index}:{file_index}",
+            "kind": "file",
+            "payload_sha256": _sha256_json(file_entry),
+        })
+    return entry, components
