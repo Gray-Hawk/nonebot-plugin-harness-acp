@@ -82,7 +82,7 @@ class R12HostTests(unittest.IsolatedAsyncioTestCase):
                 await update(ws, 's', 'agent_message', messageId=f'a{i}', content=[{'type': 'text', 'text': 'ok'}])
                 await update(ws, 's', 'state_update', state='idle', stopReason='end_turn')
 
-        render = prompt_builder._assemble_zero_wrap_media_parts
+        render = prompt_builder._assemble_media_parts
         cases = [(render('长正文 [图片]', [[FRAME]], []), '长正文 [图片]'),
                  (render('[表情包]', [], [[FRAME, FRAME]]), '[表情包]')]
         async with peer(script) as url:
@@ -93,7 +93,9 @@ class R12HostTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.raw_text, 'ok')
             finally:
                 await host.close()
-        self.assertEqual([r['prompt'] for r in frames], [[{'type': 'text', 'text': text}] for _, text in cases])
+        # 文本对端拿不到图片字节，保留文本与帧标签（带号标签即取图地址）。
+        self.assertEqual([r['prompt'] for r in frames],
+                         [[part for part in content if part['type'] == 'text'] for content, _ in cases])
         self.assertEqual([r['_meta'][KEY]['recentReferences'] for r in frames], ['m:1#0', 'm:2#0'])
 
     async def test_text_only_v1_accepts_a_bare_image_as_a_placeholder(self):

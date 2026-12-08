@@ -397,12 +397,18 @@ def build_mcp_app(
         user_id: str | None = None,
         limit: int = 20,
         before_ts: int | None = None,
+        message_ids: list[int] | None = None,
     ) -> GetRecentMessagesResult:
         """Fetch recent messages from a group buffer or a private-chat buffer.
 
         Group chat: pass group_id only. Private chat: pass user_id only (the owner of
         that private conversation) and omit group_id. Exactly one of group_id / user_id
         must be given. Private reads require an identifiable caller. Use sparingly.
+
+        To re-read specific messages by their plugin id (`m:<id>`), pass
+        `message_ids` (1..20): the reply then carries exactly those messages (deduped,
+        in time order) and `limit`/`before_ts` are ignored. Ids that do not belong to
+        this chat are silently dropped — still exactly one of group_id / user_id.
         """
         inp = GetRecentMessagesInput(
             adapter=adapter,
@@ -410,11 +416,13 @@ def build_mcp_app(
             user_id=user_id,
             limit=limit,
             before_ts=before_ts,
+            message_ids=message_ids,
         )
         result = await get_recent_messages_impl(inp, message_buffer=message_buffer, scope=caller_scope_from_request())
         _log_tool_call(
             "get_recent_messages",
-            f"adapter={adapter} group={group_id} user={user_id} limit={limit}",
+            f"adapter={adapter} group={group_id} user={user_id} limit={limit}"
+            + (f" ids={message_ids}" if message_ids else ""),
             f"messages={len(result.messages)}" + (f" error={_clip(result.error)!r}" if result.error else ""),
         )
         return result

@@ -21,12 +21,27 @@ from ..core.bot_registry import BotRegistry
 from ..core.inflight import InflightRegistry
 from ..core.message_buffer import MessageBuffer
 
-from ..core.session import session_manager
+from ..core.session import SessionManager, session_manager
 from ..core.storage.image_cache import ImageCache
 from ..core.storage.image_fetcher import ImageFetcher
 from ..core.storage.message_store import MessageStore
 from ..core.storage.session_key_store import SessionKeyStore
 from .server import build_mcp_app
+
+
+def _session_max_message_id(store: MessageStore, internal_id: str) -> int | None:
+    """会话 internal_id → 该会话在库里的最大 m:id（空库 0，取不到 None）。
+
+    压缩下界的锚点只有这一个来源：internal_id 的第一段是业务会话域，消息库的
+    adapter 过滤按同一域收口，群按 group_id、私聊按 private_owner_id。
+    """
+    comp = SessionManager._parse_internal_id(internal_id)
+    if comp is None:
+        return None
+    adapter, is_private, user_id, group_id = comp
+    return store.max_message_id(
+        adapter, group_id, owner_user_id=user_id if is_private else None
+    )
 
 
 class _ToolValidationLogRedirect(logging.Filter):
@@ -136,6 +151,11 @@ def init_runtime_state() -> None:
         # 分文件存放，避免消息库按天数和行数清理时误删会话映射。
         session_key_store = SessionKeyStore(db_path=db_path.parent / "session_keys.db")
         session_manager.bind_store(session_key_store)
+    if message_store is not None:
+        # 新建/清场时锚定压缩下界的唯一数据源：本会话在库里的最大 m:id。
+        session_manager.bind_context_floor_source(
+            lambda internal_id: _session_max_message_id(message_store, internal_id)
+        )
     if delivery_ledger is None:
         delivery_ledger = DeliveryLedger(db_path=db_path.parent / "delivery_ledger.db")
     if not running_sources:

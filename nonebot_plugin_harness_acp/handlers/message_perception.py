@@ -22,7 +22,7 @@ from ..core.message_origin import MessageOrigin
 from ..core.misc_config import load_misc_config
 from ..utils import get_adapter_name
 
-from .message_ingress import _extract_sender_nickname, _now_ms
+from .message_ingress import _extract_sender_nickname, _now_ms, _resolve_local_reply_id
 from .message_media import (
     ForwardDisplay,
     _collect_at_placeholders,
@@ -286,6 +286,14 @@ async def handle_perception(bot: Bot, event: Event):
     quote_prefix = _compose_quote_prefix(replied, len(image_urls) + len(sticker_urls))
     if quote_prefix:
         msg_text = f"{quote_prefix} {msg_text}".strip()
+    # 被引消息的插件 m:id：平台号在本会话范围内反查；查不到 None（渲染期保守回退）。
+    # 前缀长度一并记下，渲染期按这个精确边界替换成精简引用，绝不动用户手打正文。
+    reply_to_msg_id = _resolve_local_reply_id(
+        _mcp.message_store, adapter_name,
+        None if target.private else target.id, replied.msg_id,
+        owner_user_id=user_id if target.private else None,
+    )
+    quote_prefix_len = len(quote_prefix) if quote_prefix else None
 
     now = _now_ms()
     group_id = None if target.private else target.id
@@ -327,6 +335,8 @@ async def handle_perception(bot: Bot, event: Event):
         is_bot=False,
         forward_content=_forward_full_for_store(forward_full),
         qq_message_id=qq_message_id,
+        reply_to_msg_id=reply_to_msg_id,
+        quote_prefix_len=quote_prefix_len,
     )
     _mcp.message_buffer.append(buffered)
     if buffered.id is not None:

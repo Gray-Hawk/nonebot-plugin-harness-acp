@@ -153,7 +153,7 @@ def rendered(*, context: str = BASE_CONTEXT, closing: str = CLOSING):
     from nonebot_plugin_harness_acp.core.prompt_builder import RenderedTurnContent
 
     return RenderedTurnContent(
-        content="REAL BODY", recent_references=context
+        content="REAL BODY", request_context=context
     )
 
 
@@ -166,7 +166,7 @@ class TurnInjectionTests(_TurnHarness):
             service.calls[0]["scope"],
             logical_scope("onebotv11", is_private=False, user_id="u1", group_id="g1"),
         )
-        self.assertEqual(kwargs["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(kwargs["acp_turn_context"], {"requestClock": BASE_CONTEXT})
         self.assertEqual(kwargs["acp_memory_block"], BLOCK)
         self.assertEqual(kwargs["user_content_override"], "REAL BODY")
 
@@ -178,7 +178,7 @@ class TurnInjectionTests(_TurnHarness):
             service.calls[0]["scope"],
             logical_scope("onebotv11", is_private=True, user_id="u1", group_id=None),
         )
-        self.assertEqual(kwargs["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(kwargs["acp_turn_context"], {"requestClock": BASE_CONTEXT})
         self.assertEqual(kwargs["acp_memory_block"], BLOCK)
         self.assertEqual(kwargs["user_content_override"], "REAL BODY")
 
@@ -187,13 +187,13 @@ class TurnInjectionTests(_TurnHarness):
         kwargs = await self._run_reactive(
             service=StubMemoryService(block=""), rendered=rendered()
         )
-        self.assertEqual(kwargs["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(kwargs["acp_turn_context"], {"requestClock": BASE_CONTEXT})
         self.assertEqual(kwargs["user_content_override"], "REAL BODY")
 
     async def test_recall_failure_does_not_block_chat(self) -> None:
         service = StubMemoryService(fail=RuntimeError("memory exploded"))
         kwargs = await self._run_reactive(service=service, rendered=rendered())
-        self.assertEqual(kwargs["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(kwargs["acp_turn_context"], {"requestClock": BASE_CONTEXT})
         self.assertEqual(kwargs["user_content_override"], "REAL BODY")
 
     async def test_standard_acp_recalls_in_same_scope(self) -> None:
@@ -203,7 +203,7 @@ class TurnInjectionTests(_TurnHarness):
         )
         self.assertEqual(service.calls[0]["scope"], "qqtpc:group:g1")
         self.assertEqual(service.ingested, [])
-        self.assertEqual(kwargs["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(kwargs["acp_turn_context"], {"requestClock": BASE_CONTEXT})
 
 class BlankBodyGuardTests(_TurnHarness):
     """空白正文在 ACP 入口直接空置：不召回、不调度回采、组包逐字不变。"""
@@ -225,7 +225,7 @@ class BlankBodyGuardTests(_TurnHarness):
         self.assertEqual(service.calls, [])  # 连 recall_block 都没进
         self.assertEqual(service.ingested, [])
         self.assertEqual(scheduled, [])
-        self.assertEqual(reactive["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(reactive["acp_turn_context"], {"requestClock": BASE_CONTEXT})
         self.assertEqual(reactive["user_content_override"], "REAL BODY")
 
         service.calls.clear()
@@ -236,7 +236,7 @@ class BlankBodyGuardTests(_TurnHarness):
             )
         self.assertEqual(service.calls, [])
         self.assertEqual(service.ingested, [])
-        self.assertEqual(passive["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(passive["acp_turn_context"], {"requestClock": BASE_CONTEXT})
 
     async def test_pure_whitespace_body_is_blank(self) -> None:
         await self._assert_blank("   \u3000\n\t ")
@@ -251,7 +251,7 @@ class BlankBodyGuardTests(_TurnHarness):
             service=service, rendered=rendered(), text="  我想喝点东西\n"
         )
         self.assertEqual(service.calls[0]["query"], "我想喝点东西")
-        self.assertEqual(kwargs["acp_turn_context"], {"recentReferences": BASE_CONTEXT})
+        self.assertEqual(kwargs["acp_turn_context"], {"requestClock": BASE_CONTEXT})
         self.assertEqual(kwargs["acp_memory_block"], BLOCK)
 
 

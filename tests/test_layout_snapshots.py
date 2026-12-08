@@ -1,4 +1,4 @@
-"""Plain ACP user payload snapshots, with real history/context indices."""
+"""Chat payload snapshots: per-message headers plus per-turn `_meta` facts."""
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -18,23 +18,30 @@ class NormalSingleMessageLayoutTests(TestCase):
         with patch.object(pb, '_current_time_str', return_value='2026-11-18 周三 12:00'):
             result = pb.build_reactive_user_content(addressed_to_bot=False, recent_messages=[],
                 rows=[row(11, '你怎么看', '7')], current_image_urls=[], adapter='onebotv11', self_id='99')
-        self.assertEqual(result.content, '你怎么看')
+        self.assertEqual(result.content, '[m:11] [普通用户] [id=42 user=小光]:\n你怎么看')
+        self.assertNotIn('聊天消息区域', result.content)
+        self.assertEqual(result.request_context, '（当前时间：2026-11-18 周三 12:00）')
         self.assertEqual(result.context_notices, '')
-        self.assertIn('（当前时间：2026-11-18 周三 12:00）', result.request_context)
-        self.assertIn('[id=42 user=小光] [m:11]；正文第1行', result.request_context)
         self.assertIn('独立一行 §', result.closing_reminder)
 
     def test_passive_single_message_snapshot(self):
         result = pb.build_passive_user_content(recent_messages=[], rows=[row(12, '在吗')],
             current_image_urls=[], is_private=True, adapter='onebotv11', self_id='99')
-        self.assertEqual(result.content, '在吗')
-        self.assertEqual(result.context_notices, '')
-        self.assertIn('[m:12]；正文第1行', result.request_context)
+        self.assertIn('[m:12]:\n在吗', result.content)
+        self.assertNotIn('[id=', result.content)
+        self.assertTrue(result.request_context.startswith('（当前时间：'), result.request_context)
 
-    def test_two_messages_keep_unwrapped_payload_and_separate_indices(self):
+    def test_two_messages_keep_their_own_headers(self):
         result = pb.build_passive_user_content(recent_messages=[],
             rows=[row(21, '第一句'), row(22, '第二句')], current_image_urls=[],
             is_private=True, adapter='onebotv11', self_id='99')
-        self.assertEqual(result.content, '第一句\n第二句')
-        self.assertIn('[m:21]；正文第1行', result.request_context)
-        self.assertIn('[m:22]；正文第2行', result.request_context)
+        self.assertIn('[m:21]:\n第一句\n\n[m:22]:\n第二句', result.content)
+
+    def test_history_rows_join_the_same_region_in_old_to_new_order(self):
+        result = pb.build_reactive_user_content(
+            addressed_to_bot=False, recent_messages=[row(2, '较早'), row(1, '更早')],
+            rows=[row(3, '当前')], current_image_urls=[], adapter='onebotv11', self_id='99')
+        self.assertLess(result.content.index('[m:1]'), result.content.index('[m:2]'))
+        self.assertLess(result.content.index('[m:2]'), result.content.index('[m:3]'))
+        self.assertIn('[m:1] [普通用户] [id=42 user=小光]:\n更早', result.content)
+        self.assertNotIn('索引', result.request_context)

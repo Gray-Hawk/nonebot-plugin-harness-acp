@@ -14,7 +14,7 @@ from nonebot_plugin_harness_acp.core.acp import prompt_blocks
 
 class FinalPromptTests(unittest.TestCase):
     def test_dynamic_frame_prose_uses_fullwidth_comma_without_breaking_addresses(self):
-        parts = pb._assemble_zero_wrap_media_parts('正文', [['frame1', 'frame2']], [])
+        parts = pb._assemble_media_parts('正文', [['frame1', 'frame2']], [])
         text = '\n'.join(block['text'] for block in parts if block['type'] == 'text')
         self.assertIn('第1/2帧，同一动图按时间顺序', text)
         self.assertNotIn('帧,', text)

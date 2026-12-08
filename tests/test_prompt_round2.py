@@ -111,7 +111,9 @@ class PlainTextPromptResidueTests(unittest.TestCase):
         for interface in ("standard", "standard_stdio"):
             prompt = render(interface, private=False)
             with self.subTest(interface=interface):
-                self.assertIn("两者等价。", prompt)
+                # 行头写法只有现行一种：id= 在前、昵称在后；旧的括号备注与悬空括号都不留。
+                self.assertIn("id= 在最前、昵称在 user= 之后", prompt)
+                self.assertNotIn("[user=昵称 id=ID]", prompt)
                 self.assertNotIn("两者等价）。", prompt)
 
 

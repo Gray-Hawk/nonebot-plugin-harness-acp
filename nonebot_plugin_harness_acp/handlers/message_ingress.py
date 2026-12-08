@@ -232,6 +232,27 @@ def _format_quote_prefix(replied_text: str, sender_label: str) -> str:
     return f"(引用: {replied_text})"
 
 
+def _resolve_local_reply_id(
+    store,
+    adapter_name: str,
+    group_id: str | None,
+    replied_msg_id,
+    *,
+    owner_user_id: str | None = None,
+) -> int | None:
+    """平台被引消息号 → 本会话内的插件 m:id；查不到返回 None。
+
+    入站绑定引用关系的唯一入口：范围收在 adapter 会话域 + 群号／私聊归属里，
+    跨群／跨私聊的相同平台号不会串起来。查不到（平台没给号、老库无映射、被引
+    消息在别的会话）一律 None——渲染期据此保守回退完整引文。
+    """
+    if store is None or replied_msg_id is None:
+        return None
+    return store.local_id_for_qq_message_id(
+        adapter_name, group_id, replied_msg_id, owner_user_id=owner_user_id
+    )
+
+
 def _rewrite_quoted_ats(placeholders: list[str]) -> str:
     """引用内历史@改写:['@全体', '@<id>'] → '提及全体 提及<id>',空列表返 ''。
 

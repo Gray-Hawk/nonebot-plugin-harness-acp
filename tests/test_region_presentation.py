@@ -1,4 +1,4 @@
-"""NB's non-human notices and ACP user content remain separate."""
+"""聊天消息正文与系统通知区分开：引用原文与媒体寻址落在正文与多模态 parts。"""
 import unittest
 from unittest.mock import patch
 
@@ -32,12 +32,15 @@ class RegionPresentationTests(unittest.TestCase):
             with self.subTest(build=build.__name__):
                 value = build(rows=[row], recent_messages=[human(40, '普通历史正文')],
                               current_image_urls=[(('quote', 41, 0), ['data:image/png;base64,AAAA'])], **options)
-                self.assertEqual(value.content[0], {'type': 'text', 'text': f'{prefix} 看看'})
-                self.assertEqual([b['type'] for b in value.content], ['text', 'image_url'])
-                self.assertIn('[m:41]#0', value.recent_references)
-                self.assertIn('正文第1-2行', value.recent_references)
-                self.assertNotIn(prefix, value.recent_references)
-                self.assertNotIn('普通历史正文', value.recent_references)
+                texts = [part['text'] for part in value.content if part['type'] == 'text']
+                region, label = texts
+                # 引用原文只出现一次，且随本条消息自己的行头一起落在持久化正文里。
+                self.assertEqual(region.count(prefix), 1, region)
+                self.assertIn('[m:40]', region)
+                self.assertIn('[m:41]', region)
+                self.assertEqual(label, '[引用图 m:41#0]')
+                self.assertEqual([part['type'] for part in value.content], ['text', 'text', 'image_url'])
+                self.assertNotIn('m:41#0', value.request_context)
 
     def build(self, rows, *, history=(), **kw):
         with patch.object(pb, '_current_time_str', return_value='2026-12-02 周三 12:00'):
@@ -45,16 +48,17 @@ class RegionPresentationTests(unittest.TestCase):
                                                   current_image_urls=[], adapter='onebotv11',
                                                   self_id='99', **kw)
 
-    def test_human_payload_stays_unwrapped(self):
+    def test_human_payload_keeps_message_headers(self):
         value = self.build([human(3, '第一句\n第二行'), human(4, '第二句')],
                            history=[human(2, '较新历史'), human(1, '较早历史')], addressed_to_bot=False)
-        self.assertEqual(value.content, '第一句\n第二行\n第二句')
+        self.assertTrue(value.content.startswith('[m:1] '))
+        self.assertNotIn('聊天消息区域', value.content)
+        self.assertNotIn('仅含尚未推送过的新消息', value.content)
+        self.assertIn('[m:1] [普通用户] [id=42 user=小光]:\n较早历史', value.content)
+        self.assertIn('[m:3] [普通用户] [id=42 user=小光]:\n第一句\n第二行', value.content)
+        self.assertIn('[m:4] [普通用户] [id=42 user=小光]:\n第二句', value.content)
         self.assertEqual(value.context_notices, '')
-        self.assertTrue(value.request_context.startswith('（当前时间：2026-12-02'))
-        indices = [value.request_context.index(f'm:{i}') for i in range(1, 5)]
-        self.assertEqual(indices, sorted(indices))
-        self.assertIn('正文第1-2行', value.request_context)
-        self.assertIn('正文第3行', value.request_context)
+        self.assertEqual(value.request_context, '（当前时间：2026-12-02 周三 12:00）')
         self.assertIn('§', value.closing_reminder)
 
     def test_nb_notices_keep_fixed_labels_outside_chat_content(self):
@@ -68,8 +72,8 @@ class RegionPresentationTests(unittest.TestCase):
     def test_note_and_addressing_stay_in_system_notices(self):
         value = self.build([human(3, '你好', at=('99',))], addressed_to_bot=True,
                            sender_blacklisted=True, plugin_note='锚已过期')
-        self.assertEqual(value.content, '你好')
+        self.assertIn('[有人@我] [m:3] [普通用户] [id=42 user=小光]:\n你好', value.content)
         self.assertIn('[插件提示：锚已过期]', value.context_notices)
         self.assertIn('[黑名单：', value.context_notices)
         self.assertNotIn('[寻址：', value.context_notices)
-        self.assertIn('m:3', value.request_context)
+        self.assertNotIn('m:3', value.request_context)

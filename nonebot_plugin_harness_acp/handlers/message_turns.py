@@ -58,6 +58,7 @@ from ..core.outbound import (
 from ..core.reply_resolution import resolve_reply
 
 from ..core.prompt_builder import (
+    QuoteContext,
     build_passive_user_content,
     build_reactive_user_content,
     split_unpushed_messages,
@@ -75,9 +76,44 @@ from .message_ingress import (
 )
 from .message_perception import UNSPECIFIED_TRIGGER
 
+def _build_quote_context(
+    adapter_name: str,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+    rows,
+) -> QuoteContext:
+    """本轮引用改写所需事实：压缩下界、推送水位、本轮号集合、被引消息媒体号。
+
+    全部取自会话状态与消息库，不新增第二套状态；边界未知时 floor 为 None，
+    渲染层据此一律回退完整引文。
+    """
+    floor = session_manager.get_context_floor(
+        adapter_name, user_id, group_id, is_private=is_private
+    )
+    watermark = session_manager.get_push_watermark(
+        adapter_name, user_id, group_id, is_private=is_private
+    )
+    rows = list(rows)
+    current_ids = frozenset(r.id for r in rows if r.id is not None)
+    quoted_ids = sorted({r.reply_to_msg_id for r in rows if r.reply_to_msg_id is not None})
+    media: dict[int, str] = {}
+    store = _mcp.message_store
+    if quoted_ids and store is not None:
+        media = store.quoted_media_facts(
+            adapter_name, group_id, quoted_ids,
+            owner_user_id=user_id if is_private else None,
+        )
+    return QuoteContext(
+        floor_msg_id=floor,
+        push_watermark=watermark,
+        current_msg_ids=current_ids,
+        quoted_media=media,
+    )
+
+
 def _memory_service():
     from ..memory.service import memory_service
-
     return memory_service
 
 
@@ -137,11 +173,10 @@ def _schedule_memory_ingest(*, result, natural, scope, message_id=None):
 
 
 def _turn_context_kwargs(rendered):
-    # request_context also contains indexed references and anchors; those already
-    # have their own wire fields. Project its time heading only once.
+    # 逐轮事实各走自己的 wire 字段：时钟只投影 request_context 的标题行一次。
+    # recentReferences 只保留在配置与宿主 4 字段白名单里；本轮不再产生该类内容。
     clock = getattr(rendered, 'request_context', '').partition('\n\n')[0]
-    fields = {'recentReferences': getattr(rendered, 'recent_references', ''),
-              'taskNotes': getattr(rendered, 'task_notes', ''),
+    fields = {'taskNotes': getattr(rendered, 'task_notes', ''),
               'pinnedTasks': getattr(rendered, 'pinned_tasks', ''),
               'requestClock': clock,
               'contextNotices': getattr(rendered, 'context_notices', ''),
@@ -544,17 +579,24 @@ async def _run_passive_turn(
     source_event_id = current_buffered.source_event_id if current_buffered is not None else None
 
 
-    # 群聊被动回退路径补充最近旁观历史；before_ts=now_ms 排除当前事件刚写入的消息避免重复。
-    # 私聊不在此处注入群历史（由会话上下文承载）；历史放进 user content 以维持 system 字节稳定。
+    # 群聊被动回退路径补充尚未推送的旁观历史；before_ts=now_ms 排除当前事件刚写入的
+    # 消息避免重复。私聊不在此处注入群历史（由会话上下文承载）；历史与触发批一起进
+    # user content 的聊天消息区域，按既有 push watermark 增量推进，翻轮不重推。
     recent: list[BufferedMessage] = []
+    recent_full: list[BufferedMessage] = []
+    new_watermark: int | None = None
     if not is_private and group_id and _mcp.message_buffer is not None:
-        recent = list(
+        recent_full = list(
             _mcp.message_buffer.get_recent(
                 adapter=adapter_name,
                 group_id=group_id,
                 limit=load_chat_config().history_message_limit,
                 before_ts=now_ms,
             )
+        )
+        recent, new_watermark = split_unpushed_messages(
+            recent_full,
+            session_manager.get_push_watermark(adapter_name, user_id, group_id),
         )
 
     recent = _filter_current_rows(recent, current_rows)
@@ -593,7 +635,7 @@ async def _run_passive_turn(
     current_row = current_buffered
     render_rows = list(current_rows or ([current_row] if current_row is not None else []))
     addressable_current_rows = [r for r in render_rows if r.id is not None]
-    label_index = build_media_address_index(list(recent) + addressable_current_rows)
+    label_index = build_media_address_index(list(recent_full) + addressable_current_rows)
     input_kwargs = _turn_input_kwargs(render_rows, adapter=adapter_name, group_id=group_id,
                                       user_id=user_id if is_private else None)
     if is_private:
@@ -601,7 +643,7 @@ async def _run_passive_turn(
     else:
         inline_urls = _collect_inline_image_urls(
             media_cfg,
-            window_msgs=recent,
+            window_msgs=recent_full,
             current_image_urls=image_urls,
             current_user_id=user_id,
             addressed_to_bot=True,
@@ -631,6 +673,9 @@ async def _run_passive_turn(
         render_rows[-1] = replace(
             render_rows[-1], content=f"{render_rows[-1].content} {absent_note}".strip(),
         )
+    quote_ctx = _build_quote_context(
+        adapter_name, is_private, user_id, group_id, list(recent) + render_rows,
+    )
     user_content_renderer = build_passive_user_content(
         recent_messages=recent,
         rows=render_rows,
@@ -654,6 +699,7 @@ async def _run_passive_turn(
         # adapter 用于 admin_users/master_users 复合键归属。
         self_id=str(bot.self_id),
         adapter=adapter_name,
+        quote_ctx=quote_ctx,
     )
     # 用户正文与逐轮辅助上下文分开提取；由 ACP host 按协商结果投影。
     user_content = user_content_renderer.content
@@ -686,6 +732,23 @@ async def _run_passive_turn(
             is_private=is_private, group_id=group_id,
         ),
     )
+
+    # 与 reactive 同一规则：失败准入不推进聊天区水位，防止未推成功的行被跳过。
+    if new_watermark is not None and not (result.is_transport_error or result.is_local_refusal
+                                          or result.is_interrupted):
+        session_manager.advance_push_watermark(
+            adapter_name, user_id, group_id, new_watermark, expected_key=session_key,
+        )
+    if is_private:
+        # 私聊水位：本批已推送的最大 m:id。引用边界判定据此证明被引消息“已进过本会话”；
+        # 失败准入同样不推进（与群聊同一口径）。
+        pushed_max = max((r.id for r in render_rows if r.id is not None), default=None)
+        if pushed_max is not None and not (result.is_transport_error or result.is_local_refusal
+                                           or result.is_interrupted):
+            session_manager.advance_push_watermark(
+                adapter_name, user_id, group_id, pushed_max, expected_key=session_key,
+                is_private=True,
+            )
 
     _schedule_memory_ingest(result=result, natural=natural,
                             message_id=input_kwargs.get('acp_message_id'),
@@ -998,6 +1061,9 @@ async def _run_reactive_turn(
         render_rows[-1] = replace(
             render_rows[-1], content=f"{render_rows[-1].content} [图片]".strip(),
         )
+    quote_ctx = _build_quote_context(
+        adapter_name, False, user_id, group_id, list(recent) + render_rows,
+    )
     user_content_renderer = build_reactive_user_content(
         addressed_to_bot=addressed_to_bot,
         recent_messages=recent,
@@ -1023,6 +1089,7 @@ async def _run_reactive_turn(
         # 身份栏与 [有人@我]:与 passive 同一事实源,群/私两条真实路径一致。
         self_id=str(bot.self_id),
         adapter=adapter_name,
+        quote_ctx=quote_ctx,
     )
     # 用户正文与逐轮辅助上下文分开提取；由 ACP host 按协商结果投影。
     user_content = user_content_renderer.content

@@ -79,6 +79,9 @@ def _compress_due(ctx: IdleActionContext) -> bool:
 
 async def _compress(ctx: IdleActionContext) -> bool:
     await ctx.client.idle_acp(session_key=ctx.session_key, action='compress', is_current=ctx.is_current)
+    # 压缩完成：压缩前已推入的消息已被摘要折叠，压缩下界推进到压缩前的推送水位。
+    # 压缩后新推入的消息 `m:id > floor` 才确定仍在活跃上下文里（引用据此才精简）。
+    ctx.manager.advance_context_floor_to_watermark(*ctx.components, session_key=ctx.session_key)
     return True
 
 

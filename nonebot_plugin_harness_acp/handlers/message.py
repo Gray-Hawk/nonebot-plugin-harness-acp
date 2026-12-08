@@ -45,6 +45,7 @@ from .message_ingress import (
     _is_bot_at,
     _msg_at_only_other_users,
     _now_ms,
+    _resolve_local_reply_id,
     _warn_unassembled_throttled,
 )
 
@@ -104,7 +105,8 @@ def _build_current_fragment(
     quote_sticker_urls: list[str] | None = None,
     own_file_entries: list[dict] | None = None,
     forward_video_entries: list[dict] | None = None,
-
+    reply_to_msg_id: int | None = None,
+    quote_prefix_len: int | None = None,
 ) -> BufferedMessage:
     """构造本事件的触发 fragment（生产唯一构造点）。
 
@@ -126,7 +128,8 @@ def _build_current_fragment(
         reply_to_ts=None, is_bot=False,
         at_user_ids=tuple(at_user_ids),
         delivery_generation=delivery_generation,
-
+        reply_to_msg_id=reply_to_msg_id,
+        quote_prefix_len=quote_prefix_len,
     )
     fragment.id = _peek_event_db_id(adapter_name, event_msg_id)
     return fragment
@@ -319,6 +322,8 @@ async def handle_message(bot: Bot, event: Event, matcher: Matcher):
     quote_prefix = _compose_quote_prefix(replied, quote_base)
     if quote_prefix:
         msg_text = f"{quote_prefix} {msg_text}".strip()
+    # 被引消息的插件 m:id（本会话内反查；查不到 None）与引用前缀的精确边界。
+    quote_prefix_len = len(quote_prefix) if quote_prefix else None
 
     # 内联载荷:当前消息自己的图 + 引用图(转发图恒不内联,Q3 定案);URL 去重交给内联入口。
     image_urls = own_image_urls + replied_image_urls
@@ -388,6 +393,11 @@ async def handle_message(bot: Bot, event: Event, matcher: Matcher):
 
     group_id = None if target.private else target.id
     now = _now_ms()
+    # 被引消息的插件 m:id：本会话内按平台号反查；查不到 None（渲染期保守回退）。
+    reply_to_msg_id = _resolve_local_reply_id(
+        _mcp.message_store, adapter_name, group_id, replied_msg_id,
+        owner_user_id=user_id if target.private else None,
+    )
 
     # --- 触发判断 ---
     # addressed_to_bot 是与触发正交的寻址事实:平台确认“这条冲 bot 说的”
@@ -513,7 +523,8 @@ async def handle_message(bot: Bot, event: Event, matcher: Matcher):
         delivery_generation=delivery_generation,
         event_msg_id=event_platform_id,
         at_user_ids=at_user_ids,
-
+        reply_to_msg_id=reply_to_msg_id,
+        quote_prefix_len=quote_prefix_len,
     )
     fragment.id = trigger_db_id
     if replay.delivery_id is not None or replay.exact_event is not None:

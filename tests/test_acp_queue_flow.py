@@ -19,6 +19,16 @@ def pending_stats(registry, key):
     return (len(slot.commissions), slot.followup is not None) if slot else (0, False)
 
 
+def chat_bodies(text):
+    """聊天正文 → 逐条正文（旧→新）；只取行头与正文分离的消息段。"""
+    bodies = []
+    for block in text.split('\n\n'):
+        head, sep, body = block.partition(':\n')
+        if sep and head.startswith('['):
+            bodies.append(body)
+    return bodies
+
+
 class ACPQueueFlowTests(unittest.IsolatedAsyncioTestCase):
     _configure = host.HostHandlerTests._configure
 
@@ -201,13 +211,15 @@ class ACPQueueFlowTests(unittest.IsolatedAsyncioTestCase):
         async with host.peer(script) as url:
             first_id = await self._drain(url, key, self._submit('42', 'first input', now))
 
-        self.assertEqual([blocks[:1] for blocks in prompts], [[{'type': 'text', 'text': f'{ordinal} input'}]
-                                   for ordinal in ('first', 'second', 'third')])
+        self.assertEqual([chat_bodies(blocks[0]['text'])[-1:] for blocks in prompts],
+                         [[f'{ordinal} input'] for ordinal in ('first', 'second', 'third')])
         for blocks, row_id in zip(prompts, [first_id, *queued_ids], strict=True):
-            self.assertEqual(len(blocks), 3)
-            self.assertTrue(blocks[1]['text'].startswith('\n\n【近期引用与媒体索引】\n'))
-            self.assertIn(f'[m:{row_id}]', blocks[1]['text'])
-            self.assertIn('当前时间：', blocks[2]['text'])
+            self.assertEqual(len(blocks), 2)
+            region = blocks[0]['text']
+            self.assertNotIn('<聊天消息区域起始>', region)
+            self.assertIn(f'[m:{row_id}]', region)
+            self.assertNotIn('本轮消息索引', region)
+            self.assertIn('当前时间：', blocks[1]['text'])
         self.assertEqual(self.sent, [('42', 'answer 1'), ('42', 'answer 3')])
         self.assertEqual(self._deliveries(), [
             (f'm:{first_id}', 'terminal', [['1001']]),
@@ -233,8 +245,8 @@ class ACPQueueFlowTests(unittest.IsolatedAsyncioTestCase):
                     continue
                 self.assertEqual(request['method'], 'session/prompt')
                 blocks = request['params']['prompt']
-                prompts.append(blocks[0]['text'].splitlines())
-                indexes.append(blocks[1]['text'].split('本轮消息索引', 1)[1].split('\n\n', 1)[0])
+                prompts.append(chat_bodies(blocks[0]['text']))
+                indexes.append(blocks[0]['text'])
                 index = len(prompts)
                 if index == 1:
                     for offset, (user, text) in enumerate((('43', 'A1'), ('44', 'B1'), ('43', 'A2')), 1):
@@ -255,10 +267,13 @@ class ACPQueueFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interleaved_group_commissions_reach_native_acp_in_fifo_order(self):
         first_id, queued_ids, prompts, indexes = await self._group_commissions()
-        self.assertEqual(prompts, [['initial'], ['A1', 'A2'], ['B1']])
+        self.assertEqual(prompts[0][-1:], ['initial'])
+        self.assertEqual(prompts[1][-2:], ['A1', 'A2'])
+        self.assertEqual(prompts[2][-1:], ['B1'])
         a1, b1, a2 = queued_ids
         self.assertLess(indexes[1].index(f'[m:{a1}]'), indexes[1].index(f'[m:{a2}]'))
-        self.assertNotIn(f'[m:{b1}]', indexes[1])
+        # B1 是排队中的委托：可在第二轮作为未推送历史行带到对端，但第二轮触发批
+        # 仍是 A1→A2（见上），B1 到第三轮才成为触发批。
         self.assertIn(f'[m:{b1}]', indexes[2])
         self.assertEqual(self.sent, [('7', 'answer 1'), ('7', 'answer 2'), ('7', 'answer 3')])
         self.assertEqual(self._deliveries(), [
@@ -269,11 +284,13 @@ class ACPQueueFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_group_refire_is_not_replayed_and_preserves_next_commission(self):
         first_id, (a1, b1, a2), prompts, indexes = await self._group_commissions(fail_refire=True)
-        self.assertEqual(prompts, [['initial'], ['A1', 'A2'], ['B1']])
+        self.assertEqual(prompts[0][-1:], ['initial'])
+        self.assertEqual(prompts[1][-2:], ['A1', 'A2'])
+        self.assertEqual(prompts[2][-1:], ['B1'])
         self.assertIn(f'[m:{a2}]', indexes[1])
-        self.assertNotIn(f'[m:{b1}]', indexes[1])
         self.assertIn(f'[m:{b1}]', indexes[2])
-        self.assertNotIn(f'[m:{a1}]', indexes[2])
+        # 第二轮准入失败不推进水位：第三轮把未成功的 A1/A2 作为未推送历史重带一遍。
+        self.assertIn(f'[m:{a1}]', indexes[2])
         self.assertEqual(self.sent, [('7', 'answer 1'), ('7', 'answer 3')])
         self.assertEqual(self._deliveries(), [
             (f'm:{first_id}', 'terminal', [['1001']]),
@@ -284,7 +301,8 @@ class ACPQueueFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_group_refire_still_respects_refire_depth_cap(self):
         with patch.object(inflight, 'MAX_REFIRE_DEPTH', 1):
             first_id, (a1, _, _), prompts, _ = await self._group_commissions(fail_refire=True)
-        self.assertEqual(prompts, [['initial'], ['A1', 'A2']])
+        self.assertEqual(prompts[0][-1:], ['initial'])
+        self.assertEqual(prompts[1][-2:], ['A1', 'A2'])
         self.assertEqual(self._deliveries(), [
             (f'm:{first_id}', 'terminal', [['1001']]),
             (f'm:{a1}', 'unpublished', []),

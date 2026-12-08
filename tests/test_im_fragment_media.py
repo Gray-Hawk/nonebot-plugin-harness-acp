@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tests import _bootstrap  # noqa: E402,F401
-from tests._regions import is_region, region_rows, wrap_region  # noqa: E402
 
 from nonebot_plugin_harness_acp.core.inflight import (  # noqa: E402
     InflightRegistry,

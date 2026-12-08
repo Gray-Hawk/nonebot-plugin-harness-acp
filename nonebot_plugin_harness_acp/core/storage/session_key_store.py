@@ -32,7 +32,11 @@ _SCHEMA_STATEMENTS = [
         updated_at   REAL    NOT NULL,
         last_activity REAL   NOT NULL DEFAULT 0,
         idle_armed   INTEGER NOT NULL DEFAULT 0,
-        keepalive_last REAL  NOT NULL DEFAULT 0
+        keepalive_last REAL  NOT NULL DEFAULT 0,
+        push_watermark_key TEXT,
+        push_watermark INTEGER,
+        context_floor_key TEXT,
+        context_floor_msg_id INTEGER
     )
     """,
     # /delay 暂停状态持久化——原内存态重启即失效,
@@ -51,6 +55,16 @@ _IDLE_STATE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("last_activity", "REAL NOT NULL DEFAULT 0"),
     ("idle_armed", "INTEGER NOT NULL DEFAULT 0"),
     ("keepalive_last", "REAL NOT NULL DEFAULT 0"),
+)
+
+# 增量推送水位与压缩下界：与 session key 同库同表，key 列记下“这个值属于哪一代
+# session key”——换代后旧值自动作废（读回时比对当前 key），不需要第二套状态系统。
+# 旧库补列后全为 NULL，语义是“边界未知”，调用方保守放弃精简引用。
+_CONTEXT_STATE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("push_watermark_key", "TEXT"),
+    ("push_watermark", "INTEGER"),
+    ("context_floor_key", "TEXT"),
+    ("context_floor_msg_id", "INTEGER"),
 )
 
 
@@ -157,16 +171,17 @@ class SessionKeyStore:
         self._closed = False
 
     def _ensure_idle_state_columns(self) -> None:
-        """给存量库补 ``last_activity`` / ``idle_armed``(可重放、可重入)。
+        """给存量库补闲置状态列与上下文水位列（可重放、可重入）。
 
-        旧行取列默认值(0 / 0),等价“没记录过活动、资格关闭”:部署后不会
-        把历史会话当成刚活动过,也不会替它们开始保活或压缩。
+        旧行取列默认值（0 / 0 / NULL），等价“没记录过活动、资格关闭、边界未知”：
+        部署后不会把历史会话当成刚活动过，也不会替它们开始保活或压缩，
+        更不会把未知边界当成“全部在活跃上下文里”。
         """
         try:
             existing = {
                 row[1] for row in self._conn.execute("PRAGMA table_info(session_keys)").fetchall()
             }
-            for name, decl in _IDLE_STATE_COLUMNS:
+            for name, decl in (*_IDLE_STATE_COLUMNS, *_CONTEXT_STATE_COLUMNS):
                 if name in existing:
                     continue
                 self._conn.execute(f"ALTER TABLE session_keys ADD COLUMN {name} {decl}")
@@ -299,6 +314,51 @@ class SessionKeyStore:
         except Exception as exc:
             _log_store_failure("持久化保活时间", exc, f" ({internal_id})")
 
+    # --- 增量推送水位与压缩下界（与 session key 绑代） ---
+
+    def load_context_states(self) -> dict[str, tuple[str | None, int | None, str | None, int | None]]:
+        """返回 internal_id → （水位 key、水位、下界 key、下界）。
+
+        读失败返回空表：退化后边界未知，引用一律保守回退完整引文。
+        """
+        try:
+            rows = self._conn.execute(
+                "SELECT internal_id, push_watermark_key, push_watermark,"
+                " context_floor_key, context_floor_msg_id FROM session_keys"
+            ).fetchall()
+        except Exception as exc:
+            _log_store_failure("读取上下文水位", exc, ",本次按边界未知处理")
+            return {}
+        return {
+            r["internal_id"]: (
+                r["push_watermark_key"],
+                None if r["push_watermark"] is None else int(r["push_watermark"]),
+                r["context_floor_key"],
+                None if r["context_floor_msg_id"] is None else int(r["context_floor_msg_id"]),
+            )
+            for r in rows
+        }
+
+    def set_push_watermark(self, internal_id: str, session_key: str, value: int | None) -> None:
+        """写本代会话的水位；key 一起落库，换代后读回即作废。"""
+        try:
+            self._conn.execute(
+                "UPDATE session_keys SET push_watermark_key=?, push_watermark=? WHERE internal_id=?",
+                (session_key, None if value is None else int(value), internal_id),
+            )
+        except Exception as exc:
+            _log_store_failure("持久化推送水位", exc, f" ({internal_id})")
+
+    def set_context_floor(self, internal_id: str, session_key: str, value: int | None) -> None:
+        """写本代会话的压缩下界；``None`` = 边界未知（保守回退完整引文）。"""
+        try:
+            self._conn.execute(
+                "UPDATE session_keys SET context_floor_key=?, context_floor_msg_id=? WHERE internal_id=?",
+                (session_key, None if value is None else int(value), internal_id),
+            )
+        except Exception as exc:
+            _log_store_failure("持久化压缩下界", exc, f" ({internal_id})")
+
     # --- 会话域一次性归一(此后互切不再改库)---
 
     def migrate_session_domain(
@@ -348,10 +408,16 @@ class SessionKeyStore:
                     float(r["last_activity"] or 0.0),
                     bool(r["idle_armed"]),
                     float(r["keepalive_last"] or 0.0),
+                    r["push_watermark_key"],
+                    r["push_watermark"],
+                    r["context_floor_key"],
+                    r["context_floor_msg_id"],
                 )
                 for r in self._conn.execute(
                     "SELECT internal_id, session_key, generation, updated_at,"
-                    " last_activity, idle_armed, keepalive_last FROM session_keys"
+                    " last_activity, idle_armed, keepalive_last,"
+                    " push_watermark_key, push_watermark,"
+                    " context_floor_key, context_floor_msg_id FROM session_keys"
                 ).fetchall()
             ]
             paused_ids = [
@@ -393,21 +459,28 @@ class SessionKeyStore:
             )
 
         source = {
-            old: (key, generation, updated_at, last_activity, armed, keepalive_last)
-            for old, key, generation, updated_at, last_activity, armed, keepalive_last in key_rows
+            old: (key, generation, updated_at, last_activity, armed, keepalive_last,
+                  push_key, push_value, floor_key, floor_value)
+            for old, key, generation, updated_at, last_activity, armed, keepalive_last, \
+                push_key, push_value, floor_key, floor_value in key_rows
         }
         try:
             self._conn.execute("BEGIN IMMEDIATE")
             for old_id, new_id in key_plan:
-                key, generation, updated_at, last_activity, armed, keepalive_last = source[old_id]
+                (key, generation, updated_at, last_activity, armed, keepalive_last,
+                 push_key, push_value, floor_key, floor_value) = source[old_id]
                 if old_id in override_map:
                     key, generation = override_map[old_id]
                 self._conn.execute(
                     "INSERT INTO session_keys (internal_id, session_key, generation, updated_at,"
-                    " last_activity, idle_armed, keepalive_last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    " last_activity, idle_armed, keepalive_last,"
+                    " push_watermark_key, push_watermark,"
+                    " context_floor_key, context_floor_msg_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         new_id, key, generation, updated_at, last_activity,
                         1 if armed else 0, keepalive_last,
+                        push_key, push_value, floor_key, floor_value,
                     ),
                 )
                 self._conn.execute("DELETE FROM session_keys WHERE internal_id=?", (old_id,))

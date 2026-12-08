@@ -18,7 +18,7 @@ from typing import Any
 
 from nonebot import logger
 
-from ..message_buffer import BufferedMessage, iter_message_media
+from ..message_buffer import BufferedMessage, iter_message_media, render_compact_marks
 from ..message_origin import MessageOrigin
 
 # 写法上分两段:CREATE TABLE 之间用分号分隔的多 statement,
@@ -37,7 +37,9 @@ _SCHEMA_STATEMENTS = [
         reply_to_ts   INTEGER,  -- 兼容存档列；现役引用只用插件消息 ID 与平台回执映射。
         qq_message_id TEXT,
         private_owner_id TEXT,
-        at_ids        TEXT
+        at_ids        TEXT,
+        reply_to_msg_id INTEGER, -- 被引消息在本会话的插件 m:id（查不到为 NULL）。
+        quote_prefix_len INTEGER  -- content 开头引用前缀的精确长度（无前缀为 NULL）。
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_msgs_group_ts ON messages (adapter, group_id, ts DESC)",
@@ -194,6 +196,17 @@ class MessageStore:
             # 绝不从 content 里的 @ 文本反推(正文手打 @ 与引用转述都会误标)。
             self._conn.execute("ALTER TABLE messages ADD COLUMN at_ids TEXT")
             logger.info("[message_store] migrated: messages +at_ids column (legacy rows NULL)")
+        msg_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
+        if "reply_to_msg_id" not in msg_cols:
+            # 被引消息的插件 m:id。老行留 NULL = “引用关系未知”，压缩边界判定
+            # 因此一律保守回退完整引文，绝不猜。
+            self._conn.execute("ALTER TABLE messages ADD COLUMN reply_to_msg_id INTEGER")
+            logger.info("[message_store] migrated: messages +reply_to_msg_id column (legacy rows NULL)")
+        msg_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)")}
+        if "quote_prefix_len" not in msg_cols:
+            # 引用前缀的精确字节边界：老行 NULL = 不做替换，原样呈递。
+            self._conn.execute("ALTER TABLE messages ADD COLUMN quote_prefix_len INTEGER")
+            logger.info("[message_store] migrated: messages +quote_prefix_len column (legacy rows NULL)")
         file_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(message_files)")}
         if "milky_bot_id" not in file_cols:
             self._conn.execute("ALTER TABLE message_files ADD COLUMN milky_bot_id TEXT")
@@ -240,8 +253,8 @@ class MessageStore:
                 cur = self._conn.execute(
                     "INSERT INTO messages "
                     "(ts, adapter, group_id, user_id, nickname, content, is_bot, reply_to_ts, "
-                    "qq_message_id, private_owner_id, at_ids) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "qq_message_id, private_owner_id, at_ids, reply_to_msg_id, quote_prefix_len) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         msg.ts,
                         msg.adapter,
@@ -254,6 +267,8 @@ class MessageStore:
                         _norm_qq_message_id(msg.qq_message_id),
                         private_owner_id,
                         _encode_at_ids(msg.at_user_ids),
+                        msg.reply_to_msg_id,
+                        msg.quote_prefix_len,
                     ),
                 )
                 msg_id = cur.lastrowid
@@ -367,15 +382,17 @@ class MessageStore:
         except sqlite3.Error as exc:
             logger.warning(f"[message_store] Milky file notice update failed ({type(exc).__name__})")
 
-    def get_recent(
+    def _scope_where(
         self,
         adapter: str,
         group_id: str | None,
-        limit: int,
-        before_ts: int | None = None,
-        owner_user_id: str | None = None,
-    ) -> list[BufferedMessage]:
-        """新→旧顺序返回最近 limit 条;同 MessageBuffer.get_recent 语义。"""
+        owner_user_id: str | None,
+    ) -> tuple[str, list[Any]]:
+        """会话范围 where 子句：业务会话域 + 群 / 私聊归属二选一。
+
+        每条按 id 取内容的查询都必须经过这一个收口——群按 group_id、私聊按
+        private_owner_id，绝不让 m:id 变成跨群／跨私聊的通用钥匙。
+        """
         if group_id is None and owner_user_id is None:
             raise ValueError("owner_user_id is required when group_id is None (private chat lookup)")
         adapter_sql, adapter_params = self._adapter_filter(adapter)
@@ -387,20 +404,14 @@ class MessageStore:
         else:
             where += " AND group_id = ?"
             params.append(group_id)
-        if before_ts is not None:
-            where += " AND ts < ?"
-            params.append(before_ts)
-        params.append(limit)
-        rows = self._conn.execute(
-            "SELECT id, ts, adapter, group_id, user_id, nickname, content, is_bot, reply_to_ts, "
-            "qq_message_id, private_owner_id, at_ids "
-            f"FROM messages WHERE {where} ORDER BY ts DESC LIMIT ?",
-            params,
-        ).fetchall()
+        return where, params
+
+    def _hydrate(self, rows) -> list[BufferedMessage]:
+        """消息主行 → BufferedMessage（含媒体/转发/文件附表）。行序原样保留。"""
         if not rows:
             return []
         ids = [r["id"] for r in rows]
-        placeholders = ",".join("?" for _ in ids)
+        placeholders = ", ".join("?" for _ in ids)
         img_rows = self._conn.execute(
             "SELECT message_id, idx, url, kind FROM message_images "
             f"WHERE message_id IN ({placeholders}) ORDER BY message_id, idx",
@@ -470,9 +481,166 @@ class MessageStore:
                 private_owner_id=r["private_owner_id"],
                 forward_content=fwd_by_msg.get(r["id"]),
                 file_entries=files_by_msg.get(r["id"], []),
+                reply_to_msg_id=r["reply_to_msg_id"],
+                quote_prefix_len=r["quote_prefix_len"],
             )
             for r in rows
         ]
+
+    def get_recent(
+        self,
+        adapter: str,
+        group_id: str | None,
+        limit: int,
+        before_ts: int | None = None,
+        owner_user_id: str | None = None,
+    ) -> list[BufferedMessage]:
+        """新→旧顺序返回最近 limit 条；同 MessageBuffer.get_recent 语义。"""
+        where, params = self._scope_where(adapter, group_id, owner_user_id)
+        if before_ts is not None:
+            where += " AND ts < ?"
+            params.append(before_ts)
+        params.append(limit)
+        rows = self._conn.execute(
+            "SELECT id, ts, adapter, group_id, user_id, nickname, content, is_bot, reply_to_ts, "
+            "qq_message_id, private_owner_id, at_ids, reply_to_msg_id, quote_prefix_len "
+            f"FROM messages WHERE {where} ORDER BY ts DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return self._hydrate(rows)
+
+    def get_by_ids(
+        self,
+        adapter: str,
+        group_id: str | None,
+        message_ids: list[int],
+        *,
+        owner_user_id: str | None = None,
+    ) -> list[BufferedMessage]:
+        """同会话内按 m:id 批量精准取回（旧→新）；范围外的 id 静默缺席。
+
+        ``get_recent_messages(message_ids=[...])`` 的取数口：WHERE 仍是
+        adapter 会话域 + group／private_owner 收口，越权 id 不会出现在结果里，
+        也不返回“存在但无权”的差异信号。
+        """
+        ids = [mid for mid in message_ids if type(mid) is int and mid > 0]
+        if not ids:
+            return []
+        where, params = self._scope_where(adapter, group_id, owner_user_id)
+        placeholders = ", ".join("?" for _ in ids)
+        rows = self._conn.execute(
+            "SELECT id, ts, adapter, group_id, user_id, nickname, content, is_bot, reply_to_ts, "
+            "qq_message_id, private_owner_id, at_ids, reply_to_msg_id, quote_prefix_len "
+            f"FROM messages WHERE {where} AND id IN ({placeholders}) ORDER BY ts ASC, id ASC",
+            (*params, *ids),
+        ).fetchall()
+        return self._hydrate(rows)
+
+    def max_message_id(
+        self,
+        adapter: str,
+        group_id: str | None,
+        *,
+        owner_user_id: str | None = None,
+    ) -> int | None:
+        """本会话在库里的最大 m:id；库里没有这条会话的任何行时返回 0。
+
+        /clear 与新建会话用它锚定压缩下界：清场前的一切 ``<= floor``。查询失败
+        返回 None（边界未知，调用方保守放弃精简），绝不拿 0 冒充“库已空”。
+        """
+        try:
+            where, params = self._scope_where(adapter, group_id, owner_user_id)
+            row = self._conn.execute(
+                f"SELECT MAX(id) AS m FROM messages WHERE {where}", params
+            ).fetchone()
+        except (ValueError, sqlite3.Error) as exc:
+            logger.warning(f"[message_store] max_message_id failed ({type(exc).__name__})")
+            return None
+        if row is None:
+            return None
+        return int(row["m"]) if row["m"] is not None else 0
+
+    def quoted_media_facts(
+        self,
+        adapter: str,
+        group_id: str | None,
+        message_ids: list[int],
+        *,
+        owner_user_id: str | None = None,
+    ) -> dict[int, str]:
+        """被引消息在本会话内的媒体号清单 → ``{m:id: "图#0 #1 表情#2 文件#f0"}``。
+
+        只认该行自己的 ``message_images.idx`` 与 ``message_files.idx``：图片／表情
+        按全局枚举序给号（与 ``get_message_images`` 返回的 idx 1:1），文件用同表
+        的文件号。存在但无媒体的行给空串（键存在 = 该 m:id 在库里、在本会话内）；
+        范围外或库里没有的行不出现在返回值里。
+        """
+        ids = [mid for mid in message_ids if type(mid) is int and mid > 0]
+        if not ids:
+            return {}
+        where, params = self._scope_where(adapter, group_id, owner_user_id)
+        placeholders = ", ".join("?" for _ in ids)
+        rows = self._conn.execute(
+            f"SELECT id FROM messages WHERE {where} AND id IN ({placeholders})",
+            (*params, *ids),
+        ).fetchall()
+        present = [r["id"] for r in rows]
+        if not present:
+            return {}
+        present_ph = ", ".join("?" for _ in present)
+        marks: dict[int, list[tuple[str, int]]] = {mid: [] for mid in present}
+        for r in self._conn.execute(
+            "SELECT message_id, idx, kind FROM message_images "
+            f"WHERE message_id IN ({present_ph}) AND kind IN ('image', 'sticker') "
+            "ORDER BY message_id, idx",
+            present,
+        ).fetchall():
+            marks[r["message_id"]].append((r["kind"], r["idx"]))
+        files: dict[int, list[int]] = {mid: [] for mid in present}
+        for r in self._conn.execute(
+            "SELECT message_id, idx FROM message_files "
+            f"WHERE message_id IN ({present_ph}) ORDER BY message_id, idx",
+            present,
+        ).fetchall():
+            files[r["message_id"]].append(r["idx"])
+        out: dict[int, str] = {}
+        for mid in present:
+            parts = [render_compact_marks(marks[mid])] if marks[mid] else []
+            if files[mid]:
+                parts.append(
+                    "文件" + " ".join(f"#f{idx}" for idx in files[mid])
+                )
+            out[mid] = " ".join(part for part in parts if part)
+        return out
+
+    def local_id_for_qq_message_id(
+        self,
+        adapter: str,
+        group_id: str | None,
+        qq_message_id: Any,
+        *,
+        owner_user_id: str | None = None,
+    ) -> int | None:
+        """平台 qq_message_id → 本会话内的插件 m:id；查不到返回 None。
+
+        引用绑定唯一入口：范围与 get_reply_target 同口径（业务会话域 + 群号 /
+        私聊归属），跨群／跨私聊的相同平台号不会被串起来。
+        """
+        native = _norm_qq_message_id(qq_message_id)
+        if native is None:
+            return None
+        try:
+            where, params = self._scope_where(adapter, group_id, owner_user_id)
+            row = self._conn.execute(
+                "SELECT id FROM messages "
+                f"WHERE {where} AND qq_message_id = ? ORDER BY id DESC LIMIT 1",
+                (*params, native),
+            ).fetchone()
+        except (ValueError, sqlite3.Error) as exc:
+            logger.warning(f"[message_store] local_id_for_qq_message_id failed ({type(exc).__name__})")
+            return None
+        return int(row["id"]) if row is not None else None
+
 
     def get_message_images_meta(self, message_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
         """按 message_id 拉对应的 image 元数据(url + sha256 + mime + kind)。

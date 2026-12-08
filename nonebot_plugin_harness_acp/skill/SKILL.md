@@ -99,18 +99,23 @@ body and never mix a poke with a message.
 List all groups currently in active reactive state. Returns sessions with `expires_at`
 and `triggered_by`. Use to decide whether a delayed `push_message` is still welcome.
 
-### `get_recent_messages(adapter, group_id? | user_id?, limit?, before_ts?)`
+### `get_recent_messages(adapter, group_id? | user_id?, limit?, before_ts?, message_ids?)`
 
 Pull the latest `limit` messages from a group buffer or from one private conversation
 (capped at 50). Give exactly one target: `group_id` for a group chat, or `user_id` for
 the owner of a private chat (omit `group_id` there). Private reads return only that
 owner's conversation with the bot, including the bot's own messages in it; an
-unresolved caller gets an `error` and no messages. Prefer the
-`<recent_messages>` block already inlined in your reactive prompt, but note that on
-follow-up turns that block may only carry the not-yet-pushed increment (a block header
-line says so), not the full buffer — if the message you're looking for isn't in it, page
-back with this tool before concluding it doesn't exist. It's still context-expensive, so
-use it deliberately, not by default.
+unresolved caller gets an `error` and no messages. Prefer the chat body already inlined
+in your prompt, but note that each turn only inlines the not-yet-pushed increment (the
+static input guidance says so), not the full buffer — if the message you're looking for
+isn't in it, page back with this tool before concluding it doesn't exist. It's still
+context-expensive, so use it deliberately, not by default.
+
+To re-read specific messages, pass `message_ids` (1..20, deduped, in time order): the
+result then carries exactly those messages and ignores `limit`/`before_ts`. Ids that
+don't belong to this chat are silently dropped. This is the way to re-read the original
+text behind a compact quote such as `(引用 m:2001)` when that message is no longer in
+your live context.
 
 Each returned message carries:
 - `id` — DB primary key, stable across turns; pair with `get_message_images` to fetch images
@@ -350,14 +355,28 @@ message. Constraints:
 ## Historical media recall
 
 When the user refers to a past image (e.g. "上图", "这图", "刚才那张", "他刚发的"),
-the chat message region (`<聊天消息区域起始>`) shows `[图片]` placeholders when not inlined.
+your prompt shows `[图片]` placeholders when the image was not inlined.
 Media addressing: every addressable medium carries a per-image label —
 history lines append a compact manifest like `(图#0 #1 表情#2)` (idx runs continuous
-per message: images → stickers → quoted images → quoted stickers → forward images); inlined image parts
-are labeled by `m:<id>#<idx>` in the request context; quoted images appear as `(引用图#k)` and quoted stickers as `(引用表情#k)`
-inside the quote prefix, forward images as `[转发图#x]` inside forwarded blocks
-(registered but never inlined — fetch on demand). The label's m:id#idx is the exact
+per message: images → stickers → quoted images → quoted stickers → forward images); each
+inlined image part is preceded by its own `[图 m:<id>#<idx>]` (multi-frame GIFs:
+`[动图 m:<id>#<idx> 第i/N帧，同一动图按时间顺序]`); quoted images appear as `(引用图#k)` and quoted stickers as `(引用表情#k)`
+inside a full quote prefix, forward images as `[转发图#x]` inside forwarded blocks
+(registered but never inlined — fetch on demand), and files/videos as
+`[文件 m:<id>#f<idx>:名称]` / `[视频 m:<id>#f<idx>]` in the body. The label's m:id#idx is the exact
 address for recall.
+
+Quote prefixes come in two shapes, both anchored on the quoted message's own `m:id`:
+- `(引用 m:2001)` / `(引用 m:2001 图#0 #1 表情#2)` / `(引用 m:2001 文件#f0)` — the quoted
+  message is still in your live, uncompressed context, so only its id and media indices
+  are repeated. Numbers are that message's own `message_images`/`message_files` indices,
+  the same ones `get_message_images(message_ids=[2001])` returns.
+- `(引用 m:2001 发送者: 原文…)` — the quoted message is older than a compression/clear
+  boundary or was never pushed into this session, so the full text is kept (with the id
+  added when the row is known). A prefix with no `m:` is a quote whose original row is
+  not in this session's store.
+Use `get_recent_messages(..., message_ids=[2001])` to re-read the original text or the
+full media list behind a compact quote.
 To see the image, follow this two-step protocol:
 
 1. **Identify the message.** Each line in the chat message region starts with `[m:<id>]` —

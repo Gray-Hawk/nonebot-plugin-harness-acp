@@ -128,13 +128,13 @@ class CrossEntryByteEqualityTests(unittest.TestCase):
         self.assertEqual(cur, "[有人@我] [主人] [id=20001 user=主人号]:\n你怎么看")
 
     def test_history_row_equals_current_row(self) -> None:
-        """历史行与普通行对同一真人事实逐字节一致(都在同一聊天区里)。"""
+        """历史行与当前行对同一真人事实逐字节一致（都在同一段消息流里）。"""
         r = row(MASTER, "主人号", mid=71, at=(SELF,))
         cur = prompt_probe.render_current_rows([r], is_private=False, **ctx())
         block = prompt_probe._render_chat_region(history_rows=[r], **ctx())
         self.assertIn(cur, block)
-        self.assertIn("<聊天消息区域起始>", block)
-        self.assertIn("（聊天消息区域仅含尚未推送过的新消息，更早的对话见本会话历史记录）", block)
+        self.assertNotIn("<聊天消息区域起始>", block)
+        self.assertNotIn("（聊天消息区域仅含尚未推送过的新消息", block)
 
 
 class MediaDifferenceTests(unittest.TestCase):
@@ -144,9 +144,10 @@ class MediaDifferenceTests(unittest.TestCase):
         r = row(mid=81, at=(SELF,), images=("https://example.invalid/1.png",))
         built = pb.build_reactive_user_content(addressed_to_bot=False, recent_messages=[],
                                               rows=[r], current_image_urls=[], **ctx())
-        self.assertIn("m:81", built.request_context)
-        self.assertIn("#0", built.request_context)
-        self.assertEqual(built.content, "你怎么看")
+        # 行头带号、行尾带紧凑媒体清单，全部落在持久化正文里。
+        self.assertIn("[有人@我] [m:81] [普通用户] [id=10001 user=小光]:\n你怎么看 (图#0)", built.content)
+        self.assertTrue(built.request_context.startswith("（当前时间："))
+        self.assertNotIn("m:81", built.request_context)
 
     def test_media_without_mid_keeps_visible_manifest(self) -> None:
         r = row(mid=None, images=("https://example.invalid/1.png",))
@@ -192,14 +193,14 @@ class SingleConstructorTests(unittest.TestCase):
     """结构断言:历史和当前行共用同一个构造器。"""
 
     def test_all_entries_call_shared_constructor(self) -> None:
-        original = prompt_probe._render_chat_line
+        original = pb._render_chat_line
         calls = []
 
         def spy(row, **kwargs):
             calls.append((row.id, kwargs.get("media")))
             return original(row, **kwargs)
 
-        with patch.object(prompt_probe, "_render_chat_line", side_effect=spy):
+        with patch.object(pb, "_render_chat_line", side_effect=spy):
             prompt_probe.render_current_rows(
                 [row(MASTER, "主人号", mid=1), row(ORDINARY, "小光", mid=2)],
                 is_private=False, self_id=SELF, adapter=ADAPTER,

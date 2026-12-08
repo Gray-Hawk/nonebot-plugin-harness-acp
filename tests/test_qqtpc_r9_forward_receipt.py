@@ -79,7 +79,7 @@ class ForwardReceipt(IsolatedAsyncioTestCase):
         self.assertEqual(fragment.file_entries[0]['qq_message_id'], stored_files[0]['qq_message_id'])
         self.assertIn('(引用图#2) (引用表情#3)', payload['msg_text'])
         self.assertIn('forwarded[转发图#4][视频]', payload['msg_text'])
-        self.assertNotIn('#f2', prompt_builder._file_context_line([fragment]))
+        self.assertNotIn('#f2', prompt_builder.render_current_rows([fragment], is_private=False))
         self.api.assert_awaited_once()
 
     async def test_hidden_node_media_does_not_reach_sqlite_or_prompt(self):

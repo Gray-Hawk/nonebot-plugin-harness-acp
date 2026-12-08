@@ -74,12 +74,14 @@ group_cur = pb.build_reactive_user_content(
     rows=rows, current_image_urls=[],
     self_id=SELF, adapter=ADAPTER,
 )
-print(group_cur.request_context)
+print(group_cur.content)
 for kind, uid, name, mid in (("主人", "10001", "主人", 201), ("管理员", "10002", "管理员", 202),
                             ("普通用户", "10003", "路人", 203), ("其他BOT", "30001", "别家bot", 204)):
-    check(f"{kind}身份与已存索引", f"{kind} [id={uid} user={name}] [m:{mid}]" in group_cur.request_context)
-check("历史自身消息有独立索引", "[m:200]" in group_cur.request_context)
-check("正文不携带索引", "[m:" not in group_cur.content)
+    check(f"{kind}身份与 m:id 在正文行头",
+          f"[m:{mid}] [{kind}] [id={uid} user={name}]:" in group_cur.content)
+check("历史自身消息有独立行头", "[m:200] [我] [id=90001 user=小桥]:" in group_cur.content)
+check("正文自带 m:id 与身份，逐轮上下文不再发索引",
+      "[m:201]" in group_cur.content and "索引" not in group_cur.request_context)
 
 print("\n== 2. 群聊 recent（历史 @ 与引用/伪造文本） ==")
 recent = [
@@ -99,9 +101,9 @@ private_cur = pb.build_passive_user_content(
     recent_messages=[], rows=[human("10001", "主人", group=None, mid=401, text="在吗")],
     current_image_urls=[], is_private=True, self_id=SELF, adapter=ADAPTER,
 )
-print(private_cur.request_context)
-check("私聊单人在请求上下文保留身份，正文不包装",
-      "[m:401]" in private_cur.request_context and private_cur.content == "在吗")
+print(private_cur.content)
+check("私聊正文自带 m:id 且省略固定对方身份",
+      "[m:401]:\n在吗" in private_cur.content and "[id=" not in private_cur.content)
 
 print("\n== 4. 系统合成行 ==")
 sys_row = BufferedMessage(

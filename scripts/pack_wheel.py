@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 PACKAGE_DIR_NAME = "nonebot_plugin_harness_acp"
 MANIFEST = "scripts/wheel-runtime-files.txt"
 STAGE_ROOT_FILES = (
-    "pyproject.toml", "README.md", "LICENSE", "NoneBotPlugin.svg",
+    "pyproject.toml", "README.md", "LICENSE", "NOTICE", "NoneBotPlugin.svg",
     ".env.example", "chat_config.example.yaml", "misc_config.example.yaml",
     "media_config.example.yaml", "user_lists.example.yaml", "wake_limits.example.yaml",
     "feedback_rules.example.yaml",
@@ -89,18 +89,21 @@ def _check_payload(wheel: Path, stage: Path) -> None:
         members = archive.namelist()
         names = set(members)
         prefixes = {name.split("/", 1)[0] for name in names if name.split("/", 1)[0].endswith(".dist-info")}
-        allowed_licenses = {f"{p}/{name}" for p in prefixes for name in ("licenses/LICENSE", "LICENSE")}
+        allowed_licenses = {f"{p}/{name}" for p in prefixes for name in (
+            "licenses/LICENSE", "LICENSE", "licenses/NOTICE", "NOTICE")}
         required = expected | {f"{p}/{name}" for p in prefixes for name in metadata}
         licenses = names & allowed_licenses
         if (len(names) != len(members) or len(prefixes) != 1 or not required <= names
-                or names - required - allowed_licenses or len(licenses) != 1):
+                or names - required - allowed_licenses or len(licenses) != 2):
             raise RuntimeError(f"unexpected wheel layout: missing={sorted(required - names)}, "
                                f"extra={sorted(names - required - allowed_licenses)}, license files={sorted(licenses)}")
         for name in expected:
             if archive.read(name) != (stage / name).read_bytes():
                 raise RuntimeError(f"wheel payload differs from staging: {name}")
-        if archive.read(next(iter(licenses))) != (stage / "LICENSE").read_bytes():
-            raise RuntimeError("wheel license differs from staging")
+        for source_name in ("LICENSE", "NOTICE"):
+            member, = (name for name in licenses if name.endswith("/" + source_name))
+            if archive.read(member) != (stage / source_name).read_bytes():
+                raise RuntimeError(f"wheel {source_name} differs from staging")
 
 
 def build_wheel(

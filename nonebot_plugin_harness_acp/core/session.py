@@ -177,9 +177,17 @@ class SessionManager:
         self._activity_last_flush = 0.0
         self._idle_paused: set[str] = set()
         """被 /delay 暂停 clear 的 internal_id；compress/keepalive 不读此集合。"""
-        # 增量推送水位:internal_id -> (session_key, 已推最大消息 id)。
-        # 内存态即可——nb 重启丢水位的代价只是每群首 turn 全量重推一次,无副作用。
+        # 增量推送水位：internal_id -> (session_key, 已推最大消息 id)。群私通用。
+        # 与 session key 同库持久化（push_watermark_key 绑代），重启后状态一致。
         self._push_watermark: dict[str, tuple[str, int]] = {}
+        # 压缩下界：internal_id -> (session_key, 已确认压缩/清场边界)。
+        # 语义见 get_context_floor；``None`` = 边界未知（保守回退完整引文）。
+        self._context_floor: dict[str, tuple[str, int | None]] = {}
+        # 会话 internal_id -> 本会话在库里的最大 m:id 提供者（新建/清场时锚定下界）。
+        # 由装配层注入 MessageStore 查询；未注入时下界保持未知，绝不猜。
+        self._context_floor_source = None
+        # 已消费过的“压缩完成”事件 id:同一份完成态不在后续轮次反复推进下界。
+        self._seen_compactions: dict[str, set[str]] = {}
         # clear/T1 换代时通知 NB 交付台账，隔离旧代投递。
         self._delivery_tracker = None
         # Authentication context only; NB session keys/generations own routing.
@@ -241,6 +249,10 @@ class SessionManager:
         读回:armed 会话按真实闲置时长继续计时,disarmed 与旧库默认行保持关闭。
         **不做全量播种**——把已知会话的活动时间重填成开机时刻,等于重启后给所有
         沉默会话重新计时(该清的没清),反方向还会让刚压缩过的会话重新保活。
+
+        增量推送水位与压缩下界同样按（值、session_key）读回：只有值所属的 key
+        仍是当前映射时才生效。老库/换代后的行因此天然是“边界未知”——重启后
+        引用一律保守回退完整引文，直到新建／清场／压缩重新确立明确下界。
 
         会话库只做一次 ``{transport}+… → qqtpc+…`` 的 canonical 归一（由
         ``scripts/migrate_session_domain.py`` 在启动前显式执行）；真实 adapter
@@ -313,6 +325,17 @@ class SessionManager:
             self._idle_armed[internal_id] = armed
             self._keepalive_last[internal_id] = keepalive_last
             restored += 1
+        # 增量推送水位与压缩下界：只有值所属 key 仍是当前映射才装回。
+        for internal_id, (push_key, push_value, floor_key, floor_value) in store.load_context_states().items():
+            if self._legacy_domain_target(internal_id) is not None:
+                continue
+            key = self._cache.get(internal_id)
+            if not key:
+                continue
+            if push_key == key and push_value is not None:
+                self._push_watermark[internal_id] = (key, push_value)
+            if floor_key == key:
+                self._context_floor[internal_id] = (key, floor_value)
         if self._cache:
             logger.debug(f"[SESSION] 载入 {len(self._cache)} 条持久化 session key 映射")
         if restored:
@@ -547,7 +570,12 @@ class SessionManager:
         user_id: str,
         group_id: str | None = None,
     ) -> str:
-        """获取或创建本地会话键；已持久化的键原样续用。"""
+        """获取或创建本地会话键；已持久化的键原样续用。
+
+        新建会话时锚定压缩下界：清场时刻该会话在库里的最大 m:id（库空为 0）——
+        此前的一切旧消息 ``<= floor``，一律保守回退完整引文；已有映射的会话不改
+        下界（老库升级后仍是“未知”，直到清场／压缩重新确立）。
+        """
         internal_id = self._get_internal_id(adapter_name, is_private, user_id, group_id)
         # 登记组件,供 T1 空闲重置反查(internal_id → clear / inflight key 都需要)
         self._components[internal_id] = (adapter_name, is_private, user_id, group_id)
@@ -560,8 +588,36 @@ class SessionManager:
 
         self._cache[internal_id] = session_key
         self._persist(internal_id)
+        self._set_context_floor(internal_id, session_key, self._seed_context_floor(internal_id))
         logger.debug(f"[SESSION] 新建会话: {internal_id} -> {session_key}")
         return session_key
+
+    def bind_context_floor_source(self, source) -> None:
+        """注入“本会话在库里的最大 m:id”查询（``internal_id -> int | None``）。
+
+        装配层把 MessageStore 的查询接进来，避免 core.session 反向依赖存储实现。
+        未注入或查询失败时下界保持未知（None），引用一律回退完整引文。
+        """
+        self._context_floor_source = source
+
+    def _seed_context_floor(self, internal_id: str) -> int | None:
+        """新建/清场时锚定下界：本会话库里最大 m:id，空库为 0，取不到为 None。"""
+        source = self._context_floor_source
+        if source is None:
+            return None
+        try:
+            return source(internal_id)
+        except Exception:
+            logger.warning(f"[SESSION] 取会话最大 m:id 失败，压缩下界保持未知：{internal_id}")
+            return None
+
+    def _set_context_floor(
+        self, internal_id: str, session_key: str, value: int | None
+    ) -> None:
+        """内存 + 库一起写压缩下界（值随 session_key 绑代）。"""
+        self._context_floor[internal_id] = (session_key, value)
+        if self._store is not None:
+            self._store.set_context_floor(internal_id, session_key, value)
 
     def clear_session(
         self,
@@ -575,6 +631,7 @@ class SessionManager:
         internal_id = self._get_internal_id(adapter_name, is_private, user_id, group_id)
         self._cache.pop(internal_id, None)
         self._push_watermark.pop(internal_id, None)
+        self._context_floor.pop(internal_id, None)
         gen = self._generation.get(internal_id, 0) + 1
         self._generation[internal_id] = gen
         # 立刻把新 key 落库:generation 只活在内存的话,重启后 /clear 会失效,
@@ -582,24 +639,35 @@ class SessionManager:
         new_key = self.get_session_key(adapter_name, is_private, user_id, group_id)
         if cutoff_msg_id is not None:
             self._push_watermark[internal_id] = (new_key, cutoff_msg_id)
+            if self._store is not None:
+                self._store.set_push_watermark(internal_id, new_key, cutoff_msg_id)
+            # 清场边界：命令自身那一行（及更早）已在旧上下文里，``> cutoff`` 才是新会话。
+            self._set_context_floor(internal_id, new_key, cutoff_msg_id)
         self._fence_delivery_generation(adapter_name, is_private, user_id, group_id)
         # 手动 /clear 也是 clear 成功:计时归零 + 关闭闲置动作资格,新会话要等
         # 下一次真实活动才重新参与 clear／compress／keepalive。
         self._set_idle_state(internal_id, time.time(), armed=False)
         logger.info(f"[SESSION] 会话已重置: {internal_id} (generation={gen})")
 
-    # --- 增量推送水位(仅群聊 reactive 使用) ---
+    # --- 增量推送水位与压缩下界（群私通用，与 session key 绑代持久化） ---
 
     def get_push_watermark(
-        self, adapter_name: str, user_id: str, group_id: str
+        self,
+        adapter_name: str,
+        user_id: str,
+        group_id: str | None,
+        *,
+        is_private: bool = False,
     ) -> int | None:
         """本会话已推过的最大消息 id;None = 首推/已归零(下轮全量窗口)。
 
         水位与 session key 绑定:存储的 key 与当前映射不一致(上游轮换/
         未留 cutoff 的 /clear 后重建)即视为无效,返回 None 让下轮全量重推。
         群聊人工 /clear 留下 cutoff 时,key 与水位一起换新,仅推 cutoff 后新消息。
+        群聊与私聊共用同一份水位（同一个 internal_id 口径），私聊传
+        ``is_private=True`` 且 group_id=None。
         """
-        internal_id = self._get_internal_id(adapter_name, False, user_id, group_id)
+        internal_id = self._get_internal_id(adapter_name, is_private, user_id, group_id)
         entry = self._push_watermark.get(internal_id)
         if entry is None:
             return None
@@ -613,16 +681,18 @@ class SessionManager:
         self,
         adapter_name: str,
         user_id: str,
-        group_id: str,
+        group_id: str | None,
         msg_id: int,
         expected_key: str,
+        *,
+        is_private: bool = False,
     ) -> None:
         """推进水位(只升不降,并发 refire/ephemeral 乱序安全)。
 
         expected_key 是本轮使用的会话键：若清理或压缩已替换该键，则拒绝把旧轮水位
-        写入新会话。
+        写入新会话。写入即落库（与 key 一起），进程重启后状态一致。
         """
-        internal_id = self._get_internal_id(adapter_name, False, user_id, group_id)
+        internal_id = self._get_internal_id(adapter_name, is_private, user_id, group_id)
         key = self._cache.get(internal_id)
         if key is None or key != expected_key:
             return
@@ -631,6 +701,89 @@ class SessionManager:
             self._push_watermark[internal_id] = (key, msg_id)
         else:
             self._push_watermark[internal_id] = (key, max(entry[1], msg_id))
+        if self._store is not None:
+            self._store.set_push_watermark(internal_id, key, self._push_watermark[internal_id][1])
+
+    def get_context_floor(
+        self,
+        adapter_name: str,
+        user_id: str,
+        group_id: str | None,
+        *,
+        is_private: bool = False,
+    ) -> int | None:
+        """当前会话已确认的压缩／清场下界；None = 边界未知（必须保守回退）。
+
+        语义：``m:id > floor`` 且已推入本会话（或同轮随本轮一起推送）的消息才
+        确定仍在未压缩活跃上下文里。值随 session key 绑代：key 换代后旧值作废，
+        返回 None，直到新建／清场／压缩重新确立。
+        """
+        internal_id = self._get_internal_id(adapter_name, is_private, user_id, group_id)
+        entry = self._context_floor.get(internal_id)
+        if entry is None:
+            return None
+        key, floor = entry
+        if key != self._cache.get(internal_id):
+            self._context_floor.pop(internal_id, None)
+            return None
+        return floor
+
+    def advance_context_floor_to_watermark(
+        self,
+        adapter_name: str,
+        is_private: bool,
+        user_id: str,
+        group_id: str | None = None,
+        *,
+        session_key: str | None = None,
+    ) -> bool:
+        """压缩完成：把下界推进到压缩发生前的推送水位。
+
+        压缩前推入的消息已被摘要折叠，不再逐字位于活跃上下文；压缩后新推入的
+        ``m:id > floor`` 确定在活跃上下文内。水位未知（本会话尚未成功推送过）时
+        不改下界——没有可锚定的边界就保持原值，绝不凭猜提升。
+        返回是否真的推进了。
+        """
+        internal_id = self._get_internal_id(adapter_name, is_private, user_id, group_id)
+        key = self._cache.get(internal_id)
+        if key is None or (session_key is not None and session_key != key):
+            return False
+        entry = self._push_watermark.get(internal_id)
+        if entry is None or entry[0] != key:
+            return False
+        floor = entry[1]
+        self._set_context_floor(internal_id, key, floor)
+        return True
+
+    def note_completed_compactions(self, session_key: str, compaction_ids) -> bool:
+        """ACP 宿主报告的压缩完成 → 按 session_key 推进压缩下界。
+
+        只对**新出现**的完成态生效：同一份 completed 集合在后续轮次继续可读时
+        不会反复推进下界（否则会把压缩后新推的消息也算进“已折叠”）。
+        与记忆开关无关——压缩边界是呈递事实，不因记忆摄取关闭而停摆。
+        """
+        ids = {str(cid) for cid in compaction_ids if str(cid)}
+        if not ids:
+            return False
+        seen = self._seen_compactions.setdefault(session_key, set())
+        new_ids = ids - seen
+        if not new_ids:
+            return False
+        seen |= new_ids
+        for internal_id, key in list(self._cache.items()):
+            if key != session_key:
+                continue
+            comp = self._parse_internal_id(internal_id)
+            if comp is None:
+                continue
+            adapter, is_private, user_id, group_id = comp
+            if self.advance_context_floor_to_watermark(
+                adapter, is_private, user_id, group_id, session_key=session_key
+            ):
+                logger.info(f"[SESSION] 压缩完成，上下文下界已推进：{internal_id} （{sorted(new_ids)}）")
+                return True
+            return False
+        return False
 
     # --- 闲置动作状态(最后活动 + 资格 + 上次保活,持久化)---
 
@@ -828,10 +981,15 @@ class SessionManager:
         换代后空闲计时归零并关闭资格:新会话要等下一次真实活动才重新参与闲置动作。"""
         self._cache.pop(internal_id, None)
         self._push_watermark.pop(internal_id, None)  # 转录清空,增量推送水位归零
+        self._context_floor.pop(internal_id, None)
         gen = self._generation.get(internal_id, 0) + 1
         self._generation[internal_id] = gen
         self._cache[internal_id] = self._render_key(internal_id, gen)
         self._persist(internal_id)
+        # 自动清场同样确立边界：清场时刻库里的最大 m:id 及更早全部在旧上下文里。
+        self._set_context_floor(
+            internal_id, self._cache[internal_id], self._seed_context_floor(internal_id)
+        )
         # 业务域会话优先按当前连接/路由解析真实 adapter 再推进交付代际。
         comp = self._components_for(internal_id)
         if comp is not None:

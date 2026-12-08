@@ -95,7 +95,8 @@ def _render(mode: str, enabled: bool | None) -> dict[str, str]:
         }
     group = out["group_user"]
     private = out["private_user"]
-    out["group_user"] = group.request_context + group.closing_reminder
+    out["group_user"] = "\n\n".join(filter(None, (
+        group.request_context, group.pinned_tasks, group.closing_reminder)))
     out["private_user"] = private.request_context
     return out
 
@@ -216,7 +217,7 @@ class TaskAnchorRestoreTests(unittest.TestCase):
             addressed_to_bot=True, recent_messages=[], rows=[_row_obj()], current_image_urls=[],
             pinned_anchors=[self.record], now_ms=NOW, self_id="999", adapter="onebotv11",
         )
-        self.assertNotIn("<pinned_tasks>", off_prompt.request_context)
+        self.assertNotIn("<pinned_tasks>", off_prompt.pinned_tasks)
         # 状态仍在（读取路径本身不删数据）。
         self.assertEqual(self.manager.pinned_commissioners("onebotv11", "g1"), {"u1"})
         # 重新开启：同一份锚按原规则读回并渲染。
@@ -228,8 +229,8 @@ class TaskAnchorRestoreTests(unittest.TestCase):
             addressed_to_bot=True, recent_messages=[], rows=[_row_obj()], current_image_urls=[],
             pinned_anchors=anchors, now_ms=NOW, self_id="999", adapter="onebotv11",
         )
-        self.assertIn("<pinned_tasks>", on_prompt.request_context)
-        self.assertIn("原始委托", on_prompt.request_context)
+        self.assertIn("<pinned_tasks>", on_prompt.pinned_tasks)
+        self.assertIn("原始委托", on_prompt.pinned_tasks)
 
 
 class TaskAnchorToolGateTests(unittest.TestCase):

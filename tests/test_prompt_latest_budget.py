@@ -97,8 +97,15 @@ class PromptLatestBudgetTests(unittest.TestCase):
     def test_acp_deduplicates_input_structure_and_keeps_system_out_of_user_body(self) -> None:
         prompt = _render_system("standard", "group", anchor=True)
         self.assertEqual(prompt.count("【输入构成】"), 1)
-        self.assertNotIn("聊天消息区域", prompt)
+        # 聊天区形态只在静态输入说明里描述一次，不重复成第二份结构说明；
+        # 区域标记已彻底移除，改由静态说明交代“每轮仅含未推送新消息”。
+        self.assertNotIn("<聊天消息区域起始>", prompt)
+        self.assertNotIn("<聊天消息区域结束>", prompt)
         self.assertNotIn("消息正文按发生顺序逐条排开", prompt)
+        self.assertIn("每轮仅含未推送新消息（更早见会话历史）", prompt)
+        self.assertIn("私聊对方 `[m:<id>]:`、己 `[m:<id>] [我]:`", prompt)
+        self.assertIn("`(引用 m:<id>)` 为已推送引用", prompt)
+        self.assertIn("get_recent_messages(message_ids=[id])", prompt)
 
         row = BufferedMessage(
             ts=1_700_000_000_000,
@@ -119,7 +126,8 @@ class PromptLatestBudgetTests(unittest.TestCase):
                 self_id="90001",
                 adapter="onebotv11",
             )
-        self.assertEqual(turn.content, "帮我查一下今天的日志")
+        self.assertNotIn("<聊天消息区域起始>", turn.content)
+        self.assertIn("[m:101] [普通用户] [id=10001 user=小光]:\n帮我查一下今天的日志", turn.content)
         self.assertNotIn("<decision_protocol>", str(turn.content))
         self.assertNotIn("submit_control", str(turn.content))
 
@@ -172,7 +180,7 @@ class PromptLatestSemanticFidelityTests(unittest.TestCase):
             "`@QQ号`",
             "[CQ:at,…]",
             "[CQ:poke,…]",
-            "两者等价。",
+            "id= 在最前、昵称在 user= 之后",
             "SOUL",
             "自我归因",
             "不脑补归因",

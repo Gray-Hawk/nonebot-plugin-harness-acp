@@ -5,6 +5,8 @@
   - 私侧:adapter + user_id,内部按 (adapter, private_owner_id=user_id) 查
     `group_id IS NULL` 的私聊行(MessageStore.get_recent 已有该 where 与索引),
     只读目标 owner 的会话,不跨私聊串号。闸只有一条:调用方必须可识别。
+  - 精准回查：传 `message_ids`（1..20）时改为同会话 `WHERE id IN (…)`，
+    只返回这些 m:id（越权/不存在静默缺席），忽略 limit/before_ts。
 
 返回每条消息的 `id` (DB 主键),供 Agent 后续调用 `get_message_images`
 按 id 取图字节。不返回原始图片 URL，避免 Agent 直接
@@ -13,7 +15,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictInt, model_validator
 
 from ...core.chat_config import load_chat_config
 from ...core.routing import CallerScope
@@ -41,11 +43,36 @@ class GetRecentMessagesInput(BaseModel):
         default=None,
         description="Unix timestamp (ms);只返回 ts 严格小于此值的消息(分页拉取早于某点的历史)",
     )
+    message_ids: list[StrictInt] | None = Field(
+        default=None,
+        description=(
+            "按 m:id 精准回查（1..20 条，去重保序）：此时忽略 limit/before_ts，"
+            "只返回这些消息；越权或不属于当前会话的 id 静默忽略。"
+        ),
+    )
 
     @model_validator(mode="after")
     def _exactly_one_target(self) -> "GetRecentMessagesInput":
         if bool(self.group_id) == bool(self.user_id):
             raise ValueError("exactly one of group_id / user_id must be given")
+        return self
+
+    @model_validator(mode="after")
+    def _normalize_message_ids(self) -> "GetRecentMessagesInput":
+        """``message_ids`` 去重保序；空列表、非正整数、超上限都给出清晰校验错。"""
+        if self.message_ids is None:
+            return self
+        if not self.message_ids:
+            raise ValueError("message_ids must not be empty")
+        if len(self.message_ids) > 20:
+            raise ValueError("message_ids accepts at most 20 ids")
+        deduped: list[int] = []
+        for value in self.message_ids:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError("message_ids must be positive integers (m:id)")
+            if value not in deduped:
+                deduped.append(value)
+        self.message_ids = deduped
         return self
 
 
@@ -89,6 +116,33 @@ async def get_recent_messages_impl(
     if refusal is not None:
         return GetRecentMessagesResult(messages=[], error=refusal)
 
+    def _views(rows) -> list[RecentMessageView]:
+        return [
+            RecentMessageView(
+                id=m.id if m.id is not None else 0,
+                ts=m.ts,
+                user_id=m.user_id,
+                nickname=m.nickname,
+                content=m.content,
+                image_count=len(m.image_urls),
+                sticker_count=len(m.sticker_urls),
+                file_count=len(m.file_entries),
+                is_bot=m.is_bot,
+            )
+            for m in rows
+        ]
+
+    if inp.message_ids:
+        # 按 m:id 精准回查：WHERE 仍收在 adapter 会话域 + 群/私聊归属里，
+        # 不存在或不属于本会话的 id 静默缺席（不泄露跨会话存在性）。
+        rows = message_buffer.get_by_ids(
+            adapter=inp.adapter,
+            group_id=inp.group_id,
+            message_ids=inp.message_ids,
+            owner_user_id=inp.user_id,
+        )
+        return GetRecentMessagesResult(messages=_views(rows))
+
     cap = load_chat_config().mcp_recent_limit_max
     effective_limit = min(inp.limit, cap)
     # 群侧 owner_user_id 传了也不参与 where(store 只在 group_id IS NULL 时用它)。
@@ -99,18 +153,4 @@ async def get_recent_messages_impl(
         before_ts=inp.before_ts,
         owner_user_id=inp.user_id,
     )
-    views = [
-        RecentMessageView(
-            id=m.id if m.id is not None else 0,
-            ts=m.ts,
-            user_id=m.user_id,
-            nickname=m.nickname,
-            content=m.content,
-            image_count=len(m.image_urls),
-            sticker_count=len(m.sticker_urls),
-            file_count=len(m.file_entries),
-            is_bot=m.is_bot,
-        )
-        for m in rows
-    ]
-    return GetRecentMessagesResult(messages=views)
+    return GetRecentMessagesResult(messages=_views(rows))

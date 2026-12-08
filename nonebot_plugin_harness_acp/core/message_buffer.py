@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,17 @@ class BufferedMessage:
     """本条合并转发展开(第一层)内节点的图片 URL(kind='forward_image')。idx 接在
     引用图与引用表情之后连续编号。只注册发号、按需拉图,恒不内联。"""
     reply_to_ts: int | None = None
+    reply_to_msg_id: int | None = None
+    """本条 reply/quote 的被引消息在本会话里的插件 m:id（查不到就是 None）。
+
+    入站时用平台 ``qq_message_id`` 在同一会话范围内反查本地库得到，是渲染期
+    判断“被引消息是否仍在未压缩活跃上下文”的唯一入参；查不到（跨群/跨私聊、
+    老库无映射、平台没给引用号）一律 None，绝不猜。"""
+    quote_prefix_len: int | None = None
+    """``content`` 开头由 ``_compose_quote_prefix`` 生成的引用前缀的具体长度。
+
+    前缀只由入库侧那一个拼装点产生；渲染期按这个精确边界替换，不做正则瞎删，
+    用户自己手打的 `(引用 …)` 文本不在前缀里，永远不受影响。无引用前缀时 None。"""
     at_user_ids: tuple[str, ...] = ()
     """本条消息里**结构化 At 段**指向的账号(按事件顺序去重;不含 @全体)。
 
@@ -159,6 +171,23 @@ def build_media_address_index(rows) -> dict[str, tuple[str, int, int]]:
     return idx_map
 
 
+def render_compact_marks(items: Sequence[tuple[str, int]]) -> str:
+    """``[(kind, idx)]`` → 紧凑号清单 ``图#0 #1 表情#2``（同种媒体只在首项给词）。
+
+    行尾媒体清单与引用前缀里的被引媒体号共用这一份文法：号永远是
+    ``message_images.idx``（该条消息自己的全局连续编号），跨工具调用不会错位。
+    """
+    parts: list[str] = []
+    seen: set[str] = set()
+    for kind, idx in items:
+        if kind in seen:
+            parts.append(f"#{idx}")
+        else:
+            parts.append(f"{media_kind_word(kind, compact=True)}#{idx}")
+            seen.add(kind)
+    return " ".join(parts)
+
+
 def render_media_summary(msg: "BufferedMessage") -> str | None:
     """历史行尾紧凑媒体清单。idx 为全局连续编号,种类词只在同种媒体首次出现时给。
 
@@ -167,15 +196,7 @@ def render_media_summary(msg: "BufferedMessage") -> str | None:
     items = iter_message_media(msg)
     if not items:
         return None
-    parts: list[str] = []
-    seen: set[str] = set()
-    for i, (kind, _u) in enumerate(items):
-        if kind in seen:
-            parts.append(f"#{i}")
-        else:
-            parts.append(f"{media_kind_word(kind, compact=True)}#{i}")
-            seen.add(kind)
-    return "(" + " ".join(parts) + ")"
+    return "(" + render_compact_marks([(kind, i) for i, (kind, _u) in enumerate(items)]) + ")"
 
 
 class MessageBuffer:
@@ -215,6 +236,57 @@ class MessageBuffer:
             limit=limit,
             before_ts=before_ts,
             owner_user_id=owner_user_id,
+        )
+
+    def get_by_ids(
+        self,
+        adapter: str,
+        group_id: str | None,
+        message_ids: list[int],
+        *,
+        owner_user_id: str | None = None,
+    ) -> list[BufferedMessage]:
+        """同会话内按 m:id 批量精准取回（旧→新）；越权／不存在静默缺席。"""
+        return self._store.get_by_ids(
+            adapter, group_id, message_ids, owner_user_id=owner_user_id
+        )
+
+    def quoted_media_facts(
+        self,
+        adapter: str,
+        group_id: str | None,
+        message_ids: list[int],
+        *,
+        owner_user_id: str | None = None,
+    ) -> dict[int, str]:
+        """同会话被引消息的紧凑媒体号（键存在 = 该 m:id 在库且在本会话内）。"""
+        return self._store.quoted_media_facts(
+            adapter, group_id, message_ids, owner_user_id=owner_user_id
+        )
+
+    def max_message_id(
+        self,
+        adapter: str,
+        group_id: str | None,
+        *,
+        owner_user_id: str | None = None,
+    ) -> int | None:
+        """本会话最大 m:id（空库为 0，查询失败为 None）。"""
+        return self._store.max_message_id(
+            adapter, group_id, owner_user_id=owner_user_id
+        )
+
+    def local_id_for_qq_message_id(
+        self,
+        adapter: str,
+        group_id: str | None,
+        qq_message_id,
+        *,
+        owner_user_id: str | None = None,
+    ) -> int | None:
+        """平台 message_id → 本会话插件 m:id（入站引用绑定的唯一入口）。"""
+        return self._store.local_id_for_qq_message_id(
+            adapter, group_id, qq_message_id, owner_user_id=owner_user_id
         )
 
     def update_content(self, message_id: int, content: str) -> None:

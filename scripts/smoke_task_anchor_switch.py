@@ -95,7 +95,8 @@ def render(mode: str, enabled: bool) -> dict[str, str]:
                 adapter=ADAPTER, is_private=True, user_id=USER, group_id=None,
                 private_decision=True,
             )),
-            "group_user": group.request_context + group.closing_reminder,
+            "group_user": "\n\n".join(filter(None, (
+                group.request_context, group.pinned_tasks, group.closing_reminder))),
             "private_user": private.request_context,
         }
     finally:
@@ -207,7 +208,7 @@ check("钉入存量锚", manager.pin_anchor(
 hidden = pb.build_reactive_user_content(
     addressed_to_bot=True, recent_messages=[], rows=[row()], current_image_urls=[],
     pinned_anchors=[record], now_ms=NOW, self_id="90001", adapter=ADAPTER,
-).request_context
+).pinned_tasks
 check("关闭时提示词不渲染 pinned 块", "<pinned_tasks>" not in hidden)
 check("关闭时 manager 仍保留委托人", manager.pinned_commissioners(ADAPTER, GROUP) == {USER})
 commit(True)
@@ -216,7 +217,7 @@ check("重开后读回同一锚", [a.text for a in restored] == ["存量委托�
 shown = pb.build_reactive_user_content(
     addressed_to_bot=True, recent_messages=[], rows=[row()], current_image_urls=[],
     pinned_anchors=restored, now_ms=NOW, self_id="90001", adapter=ADAPTER,
-).request_context
+).pinned_tasks
 check("重开后提示词重新渲染 pinned 块", "<pinned_tasks>" in shown and "存量委托任务" in shown)
 print("恢复后的 pinned 块：")
 start = shown.find("<pinned_tasks>")

@@ -171,7 +171,12 @@ class HostHandlerTests(unittest.IsolatedAsyncioTestCase):
             for params, (source, text, marker) in zip(frames, cases, strict=True):
                 with self.subTest(extension=extension, source=source):
                     body, *aux = params['prompt']
-                    self.assertEqual(body['text'], '【系统触发，非真人发言】' if source else text)
+                    if source:
+                        self.assertEqual(body['text'], '【系统触发，非真人发言】')
+                    else:
+                        self.assertNotIn('<聊天消息区域起始>', body['text'])
+                        self.assertIn(f':\n{text}', body['text'])
+                        self.assertIn('[m:', body['text'])
                     if extension:
                         self.assertFalse(aux)
                         context = '\n'.join(params['_meta'][key].values())
@@ -187,15 +192,23 @@ class HostHandlerTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         for _, _, system_marker in cases[:-1]:
                             self.assertNotIn(system_marker, context)
-                        self.assertIn('本轮消息索引', context)
+                        self.assertNotIn('本轮消息索引', context)
+
+    def _assert_human_prompt(self, human, text, reference):
+        self.assertEqual(human['type'], 'text')
+        self.assertNotIn('<聊天消息区域起始>', human['text'])
+        self.assertTrue(human['text'].startswith('['), human['text'])
+        self.assertIn(f':\n{text}', human['text'])
+        self.assertIn(f'[{reference}]', human['text'])
 
     def _assert_compat_prompt(self, prompt, text, reference):
         self.assertNotIn('_meta', prompt['params'])
         human, context, *_ = prompt['params']['prompt']
-        self.assertEqual(human, {'type': 'text', 'text': text})
+        self._assert_human_prompt(human, text, reference)
         self.assertEqual(context['type'], 'text')
-        self.assertTrue(context['text'].startswith('\n\n【近期引用与媒体索引】\n'), context)
-        self.assertIn(f'[{reference}]', context['text'])
+        self.assertTrue(context['text'].startswith('\n\n【本轮系统上下文，非真人发言】\n'), context)
+        self.assertIn('当前时间：', context['text'])
+        self.assertNotIn('近期引用与媒体索引', context['text'])
 
     async def _exercise_rule_relay(self, *, is_private, allowed, control=None):
         frames = []
@@ -288,7 +301,16 @@ class HostHandlerTests(unittest.IsolatedAsyncioTestCase):
                     await client.acp_client.close_acp()
         if allowed:
             self.assertIn('fixture relay instruction', str(frames[0]['prompt']))
-            self.assertEqual(frames[0]['prompt'][0]['text'], '【系统触发，非真人发言】')
+            body = frames[0]['prompt'][0]['text']
+            if is_private:
+                self.assertEqual(body, '【系统触发，非真人发言】')
+            else:
+                # 群聊合成轮的可见正文要么只有系统占位，要么是带 m:id 的聊天行；
+                # 合成指令本身只走系统通知区，不混进聊天正文。
+                self.assertNotIn('fixture relay instruction', body)
+                self.assertNotIn('<聊天消息区域起始>', body)
+                if body != '【系统触发，非真人发言】':
+                    self.assertIn('[m:', body)
             self.assertEqual(relay._chain_counts[(key, 'relay')], 1)
         else:
             self.assertFalse(frames)
@@ -475,10 +497,10 @@ class HostHandlerTests(unittest.IsolatedAsyncioTestCase):
             await answer(ws, new, {'sessionId': 's'})
             prompt = await ws.receive_json(timeout=2)
             self.assertEqual(set(prompt['params']), {'sessionId', 'prompt', 'idempotencyKey'})
-            human, route, refs, system = prompt['params']['prompt']
+            human, route, system = prompt['params']['prompt']
             self.assertIn('当前时间：', system['text'])
             self.assertEqual(route, {'type': 'text', 'text': '\n\nMessage Context:\nPlatform: onebotv11\nChat Type: Group\nUser ID: 42\nGroup ID: 7\n\n'})
-            self._assert_compat_prompt({'params': {'prompt': [human, refs]}}, 'human text', 'm:1')
+            self._assert_human_prompt(human, 'human text', 'm:1')
             await answer(ws, prompt, {'messageId': 'u'})
             await update(ws, 's', 'state_update', state='running')
             await update(ws, 's', 'agent_message', messageId='reply', content=[

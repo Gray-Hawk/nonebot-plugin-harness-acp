@@ -41,6 +41,7 @@ class SegmentTests(unittest.IsolatedAsyncioTestCase):
 
     _start_peer = fixture.HostHandlerTests._start_peer
     _assert_compat_prompt = fixture.HostHandlerTests._assert_compat_prompt
+    _assert_human_prompt = fixture.HostHandlerTests._assert_human_prompt
     _finish_peer = fixture.HostHandlerTests._finish_peer
     _configure = fixture.HostHandlerTests._configure
     _run = fixture.HostHandlerTests._run

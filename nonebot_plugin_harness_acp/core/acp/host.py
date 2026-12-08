@@ -359,11 +359,21 @@ class ProductionHost:
             published = True
             result.run_id = run_id
             current_wire = self.candidate._client
-            if memory_ingest and current_wire is not None:
+            if current_wire is not None:
                 sid = observation['session_id']
-                if completed := getattr(current_wire, 'completed_compactions', None):
-                    from ...memory.acp_sources import compaction_rows
-                    result.acp_memory_sources = tuple(compaction_rows(sid, cid, text) for cid, text in completed(sid))
+                completed_fn = getattr(current_wire, 'completed_compactions', None)
+                done = completed_fn(sid) if completed_fn is not None else ()
+                if done:
+                    # 压缩边界是呈递事实，与记忆摄取开关无关：完成态一律推进压缩下界，
+                    # 关闭记忆时引用边界的判断同样准确。
+                    session_manager.note_completed_compactions(
+                        session_key, [cid for cid, _text in done]
+                    )
+                    if memory_ingest:
+                        from ...memory.acp_sources import compaction_rows
+                        result.acp_memory_sources = tuple(
+                            compaction_rows(sid, cid, text) for cid, text in done
+                        )
             return result
         except CandidateRefusal as exc:
             return refusal(str(exc), str(exc) if explicit_content else '')

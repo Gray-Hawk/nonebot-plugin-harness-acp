@@ -247,15 +247,15 @@ class ChatIdentityAtTests(unittest.TestCase):
             recent_messages=[], rows=[row], current_image_urls=[],
             is_private=True, self_id=SELF_ID, adapter=ADAPTER,
         )
-        self.assertEqual(private.content, "你好")
-        self.assertIn("m:7", private.request_context)
+        # 私聊只留 m:id：对方身份与 id/user 是每轮固定的重复信息。
+        self.assertNotIn("<聊天消息区域起始>", private.content)
+        self.assertEqual(private.content, "[m:7]:\n你好")
+        self.assertNotIn("[id=", private.content)
         group = pb.build_reactive_user_content(
             addressed_to_bot=False, recent_messages=[], rows=[row], current_image_urls=[],
             self_id=SELF_ID, adapter=ADAPTER,
         )
-        self.assertEqual(group.content, "你好")
-        self.assertIn("m:7", group.request_context)
-        self.assertIn("管理员 [id=20002 user=管理号]", group.request_context)
+        self.assertIn("[m:7] [管理员] [id=20002 user=管理号]:\n你好", group.content)
 
     def test_system_row_goes_to_notice_region_not_chat(self) -> None:
         """系统合成行不进聊天区,固定以 `[通知类型：摘要]` 出现在系统通知区。"""
