@@ -692,6 +692,42 @@ class HostTests(AgyAdapterCase):
         self.assertIn(header, joined)
         self.assertIn('旧事实', joined)
 
+    async def test_host_agy_skips_v1_system_context_wrapper_and_clock(self):
+        host = self.host('minimal')
+        await host.chat(
+            tracker=self.ledger(), session_key='local', content='[m:10]:\n你好',
+            prompt_blocks=[{'type': 'text', 'text': 'policy'}],
+            scope=self.scope(), approval_callback=None, activity_callback=None,
+            turn_context={
+                'requestClock': '（当前时间：2026-12-10 周四 20:34）',
+                'closingReminder': '请直接输出正文',
+            },
+        )
+        prompt, = [frame['params']['prompt'] for frame in self.frames('session/prompt')]
+        self.assertEqual(prompt, [{'type': 'text', 'text': '[m:10]:\n你好'}])
+        joined = '\n'.join(block['text'] for block in prompt if block.get('type') == 'text')
+        self.assertNotIn('本轮系统上下文', joined)
+        self.assertNotIn('当前时间：', joined)
+        self.assertNotIn('请直接输出正文', joined)
+
+    async def test_host_agy_forwards_non_empty_context_notices_without_v1_wrapper(self):
+        host = self.host('minimal')
+        notice = '<系统通知区域起始>\n[戳一戳]\n<系统通知区域结束>'
+        await host.chat(
+            tracker=self.ledger(), session_key='local', content='[m:11]:\n在吗',
+            prompt_blocks=[{'type': 'text', 'text': 'policy'}],
+            scope=self.scope(), approval_callback=None, activity_callback=None,
+            turn_context={
+                'requestClock': '（当前时间：2026-12-10 周四 20:34）',
+                'contextNotices': notice,
+            },
+        )
+        prompt, = [frame['params']['prompt'] for frame in self.frames('session/prompt')]
+        joined = '\n'.join(block['text'] for block in prompt if block.get('type') == 'text')
+        self.assertIn(notice, joined)
+        self.assertNotIn('本轮系统上下文', joined)
+        self.assertNotIn('当前时间：', joined)
+
     async def test_host_native_compact_and_recall(self):
         host = self.host('compact')
         await host.candidate.chat(session_key='local', content='hi', system_prompt='policy',

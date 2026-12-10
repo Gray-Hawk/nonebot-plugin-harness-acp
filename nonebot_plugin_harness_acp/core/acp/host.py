@@ -319,7 +319,16 @@ class ProductionHost:
                 if isinstance(memory_block, str) and (memory_text := memory_block.strip()):
                     dynamic['memory'] = (memory_text if memory_text.partition('\n')[0] == BLOCK_HEADER else
                                          f'{BLOCK_HEADER}\n{memory_text}')
-                if self.compat_mode or not getattr(wire, 'supports_turn_context', False):
+                if not self.compat_mode and getattr(wire, 'has_native_turn_clock', False):
+                    # 独立适配器每轮自带隐藏时间且系统提示已固定正文规则，不降级套通用 v1
+                    # 的系统上下文包装，也不注入冗余时钟／批尾提醒；仅当轮真有非空业务块时附送。
+                    labels = {'recentReferences': '【近期引用与媒体索引】', 'taskNotes': '【NB 便签】', 'pinnedTasks': '【任务锚】'}
+                    sections.extend(f'{labels[key]}\n{dynamic[key]}' if key in labels else dynamic[key]
+                                    for key in COMPAT_FIELDS if key in self.compat_include and key in dynamic)
+                    if notices := (turn_context.get('contextNotices') or '').strip():
+                        sections.append(notices)
+                    dynamic = {}
+                elif self.compat_mode or not getattr(wire, 'supports_turn_context', False):
                     labels = {'recentReferences': '【近期引用与媒体索引】', 'taskNotes': '【NB 便签】', 'pinnedTasks': '【任务锚】'}
                     sections.extend(f'{labels[key]}\n{dynamic[key]}' if key in labels else dynamic[key]
                                     for key in COMPAT_FIELDS if key in self.compat_include and key in dynamic)

@@ -349,6 +349,11 @@ class AgyStdioClient:
         return self.agent_capabilities.get("promptCapabilities", {}).get("image") is True
 
     @property
+    def has_native_turn_clock(self) -> bool:
+        """对端每轮自带隐藏本地时间元数据，不需要宿主往用户正文拼接时钟与系统上下文包装。"""
+        return True
+
+    @property
     def disconnected(self) -> bool:
         return self._disconnected.is_set()
 
