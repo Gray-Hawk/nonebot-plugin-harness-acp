@@ -102,6 +102,8 @@ class PendingEntry:
     # 碎片不得与聚合 msg 共用可变对象,否则合并会改写首条碎片的身份与正文。
     fragments: list[BufferedMessage] = field(default_factory=list)
     route: PendingRoute | None = None
+    # 在维护闸（/clear、/compact 等）关闭期间排入的条目；/clear 换代时可随新代保留。
+    held_during_maintenance: bool = False
 
     def __post_init__(self) -> None:
         # 播种:调用方没给序列(含沿用旧 None 形参)时本条目就是单条消息。
@@ -128,6 +130,8 @@ class InflightSlot:
     started_at: int
     delivery_generation: int | None = None
     reply_batch_busy: bool = False
+    maintenance_depth: int = 0
+    turn_active: bool = True
     live_user_id: str | None = None
     live_bot_self_id: str | None = None
     # 非委托旁观触发:只留最新一条,turn 结束后补一次跟进即可。
@@ -232,7 +236,50 @@ class InflightRegistry:
 
     def reply_batch_busy(self, key: tuple[str, str]) -> bool:
         slot = self._slots.get(key)
-        return slot is not None and slot.reply_batch_busy
+        return slot is not None and (slot.reply_batch_busy or slot.maintenance_depth > 0)
+
+    def enter_maintenance_gate(
+        self,
+        key: tuple[str, str],
+        *,
+        now_ms: int,
+        retire_pending: bool = False,
+    ) -> None:
+        """在维护窗口（/clear、/compact、自动压缩／清理前记忆收集）期间闭闸，阻止新轮与 steer。"""
+        slot = self._slots.get(key)
+        if slot is None:
+            slot = InflightSlot(
+                started_at=now_ms,
+                maintenance_depth=1,
+                turn_active=False,
+            )
+            self._slots[key] = slot
+        else:
+            slot.maintenance_depth += 1
+        if retire_pending:
+            slot.commissions.clear()
+            slot.followup = None
+
+    def is_maintenance_locked(self, key: tuple[str, str]) -> bool:
+        slot = self._slots.get(key)
+        return slot is not None and slot.maintenance_depth > 0
+
+    def exit_maintenance_gate(self, key: tuple[str, str]) -> PendingEntry | None:
+        """解除维护闸：若无在跑 turn 且队列非空，返回下一条待接力条目并移交 turn 占位。"""
+        slot = self._slots.get(key)
+        if slot is None:
+            return None
+        slot.maintenance_depth = max(0, slot.maintenance_depth - 1)
+        if slot.maintenance_depth > 0:
+            return None
+        if slot.turn_active:
+            return None
+        pending = self.pop_next_pending(key, after_ts=0)
+        if pending is None:
+            self._slots.pop(key, None)
+            return None
+        slot.turn_active = True
+        return pending
 
     def live_user_id(self, key: tuple[str, str]) -> str | None:
         slot = self._slots.get(key)
@@ -307,7 +354,13 @@ class InflightRegistry:
         else:
             slot.followup = entry
 
-    def advance_delivery_generation(self, key: tuple[str, str], generation: int) -> None:
+    def advance_delivery_generation(
+        self,
+        key: tuple[str, str],
+        generation: int,
+        *,
+        promote_maintenance: bool = False,
+    ) -> None:
         """Retire pending work without releasing the slot owned by the running turn."""
         slot = self._slots.get(key)
         if slot is None or (slot.delivery_generation is not None and generation <= slot.delivery_generation):
@@ -315,6 +368,12 @@ class InflightRegistry:
         slot.delivery_generation = generation
 
         def current(entry: PendingEntry) -> bool:
+            if promote_maintenance and entry.held_during_maintenance:
+                entry.msg.delivery_generation = generation
+                for frag in entry.fragments:
+                    frag.delivery_generation = generation
+                entry.held_during_maintenance = False
+                return True
             stamp = entry.msg.delivery_generation
             return stamp is not None and stamp >= generation
 
@@ -371,6 +430,7 @@ class InflightRegistry:
             ephemeral=ephemeral,
             fragments=list(fragments) if fragments else [],
             route=route,
+            held_during_maintenance=slot.maintenance_depth > 0,
         )
 
         if not commission:
@@ -392,6 +452,7 @@ class InflightRegistry:
         for queued in slot.commissions:
             if (
                 queued.msg.user_id == current_msg.user_id
+                and queued.held_during_maintenance == entry.held_during_maintenance
                 and ((route is None and queued.route is None) or (route is not None and route.same_destination(queued.route)))
             ):
                 merged_fragments = _merge_fragments(queued.fragments, entry.fragments)
@@ -471,9 +532,13 @@ class InflightRegistry:
         return None
 
     def exit(self, key: tuple[str, str]) -> None:
-        """释放 slot。仍在队的委托/跟进随 slot 一并丢弃(调用方应先 pop 干净)。
-        slot 不存在则 no-op。
-        """
+        """释放 slot。维护闸持有期间只结束 turn 占位，不拆除槽体。"""
+        slot = self._slots.get(key)
+        if slot is None:
+            return
+        if slot.maintenance_depth > 0:
+            slot.turn_active = False
+            return
         self._slots.pop(key, None)
 
     def is_inflight(self, key: tuple[str, str]) -> bool:

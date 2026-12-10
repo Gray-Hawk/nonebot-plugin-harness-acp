@@ -654,7 +654,10 @@ class Candidate:
             raise CandidateRefusal('没有可恢复的 ACP 会话')
         system_prompt = self._system_prompts[session_key]
         wire = await self._connection()
-        if not isinstance(wire, V2Client):
+        extension = getattr(wire, 'extension', None)
+        caps = getattr(extension, 'capabilities', frozenset())
+        native_compact_ext = action == 'compress' and 'native_compact' in caps
+        if not isinstance(wire, V2Client) and not native_compact_ext:
             raise CandidateRefusal('闲置回合需要标准 ACP v2')
         if sid not in wire.sessions or wire.sessions[sid].state == 'unknown':
             if not is_current():
@@ -681,8 +684,11 @@ class Candidate:
         def completed(_sid, terminal, _receipt, foreground):
             if terminal.get('stopReason') != 'end_turn':
                 raise CandidateFailed(None)
-            if native_command and ('completed' not in foreground.compactions.values()
-                                   or any(status != 'completed' for status in foreground.compactions.values())):
+            if native_command and not native_compact_ext and (
+                foreground is None
+                or 'completed' not in foreground.compactions.values()
+                or any(status != 'completed' for status in foreground.compactions.values())
+            ):
                 raise CandidateRefusal('对端没有确认压缩完成')
 
         await self.chat(session_key=session_key, content=content, system_prompt=system_prompt,

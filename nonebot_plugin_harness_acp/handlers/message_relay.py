@@ -143,11 +143,15 @@ async def _pop_pending_after_aggregate_window(
     取队判据走 peek_next_pending(非破坏读,与 pop 同规则),确认有货才等窗。
     """
     assert _mcp.inflight is not None
+    if _mcp.inflight.is_maintenance_locked(key):
+        return None
     if aggregate and _mcp.inflight.peek_next_pending(key, after_ts=after_ts) is not None:
         logger.debug(
             f"[ACP queue-aggregate] 等聚合窗 {_QUEUE_AGGREGATE_WINDOW_SEC}s key={key}"
         )
         await asyncio.sleep(_QUEUE_AGGREGATE_WINDOW_SEC)
+    if _mcp.inflight.is_maintenance_locked(key):
+        return None
     return _mcp.inflight.pop_next_pending(key, after_ts=after_ts)
 
 def _claim_trigger_id(adapter_name, bot, target, event_msg_id, origin, trigger_db_id):
@@ -251,7 +255,7 @@ async def _handle_passive_path(
         should_refire = False
         raise
     finally:
-        if not should_refire:
+        if not should_refire or _mcp.inflight.is_maintenance_locked(key):
             _mcp.inflight.exit(key)
         else:
             # 私聊被动路径的收尾边界先过聚合窗——窗内尾随消息
@@ -772,7 +776,7 @@ async def _handle_reactive_path(
         # 先还租约(剩余窗口不足时在这里垫到下限),再决定要不要接力 —— 顺序反了
         # 就等于让 refire 去撞一个刚死的窗口。
         _mcp.active_sessions.end_turn(lease, now_ms=_now_ms())
-        if not should_refire_pending:
+        if not should_refire_pending or _mcp.inflight.is_maintenance_locked(key):
             _mcp.inflight.exit(key)
         else:
             # 群聊 reactive 路径**不启用**聚合窗(有群级防抖合并先例,
@@ -925,7 +929,7 @@ async def _refire(
     finally:
         if lease is not None:
             _mcp.active_sessions.end_turn(lease, now_ms=_now_ms())
-        if not should_refire:
+        if not should_refire or _mcp.inflight.is_maintenance_locked(key):
             _mcp.inflight.exit(key)
             # B012 豁免: try 侧异常已被上方 except 捕获记录,不存在被吞的活异常;
             # refire 是独立 create_task 的旁路接力,CancelledError 窗口仅停机时。

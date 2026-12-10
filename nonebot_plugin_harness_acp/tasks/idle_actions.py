@@ -22,6 +22,7 @@ from ..utils import strict_master_allowed
 
 SWEEP_SEC = 60
 FAIL_COOLDOWN_SEC = 300
+T1_MEMORY_PREFLUSH_SEC = 300
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class IdleActionContext:
     last_activity: float
     now: float
     client: ACPClient
+    inflight: object | None = None
 
     def is_current(self) -> bool:
         return self.manager.is_idle_snapshot_current(self.internal_id, self.session_key, self.last_activity)
@@ -78,12 +80,51 @@ def _compress_due(ctx: IdleActionContext) -> bool:
     return ctx.now - ctx.last_activity >= ctx.cfg.session_auto_compress_sec
 
 
+def _t1_preflush_due(ctx: IdleActionContext) -> bool:
+    """定时清理前 5 分钟触发记忆预刷；超时阈值 ≤ 5 分钟、已到期清理、暂停或豁免时跳过。"""
+    reset_sec = ctx.cfg.session_idle_reset_sec
+    if reset_sec <= T1_MEMORY_PREFLUSH_SEC:
+        return False
+    _, private, user, group = ctx.components
+    return (
+        ctx.now - ctx.last_activity >= reset_sec - T1_MEMORY_PREFLUSH_SEC
+        and not _clear_due(ctx)
+        and not ctx.manager.is_idle_paused(ctx.internal_id)
+        and not ctx.cfg.idle_reset_exempt(is_private=private, user_id=user, group_id=group)
+    )
+
+
 async def _compress(ctx: IdleActionContext) -> bool:
-    await ctx.client.idle_acp(session_key=ctx.session_key, action='compress', is_current=ctx.is_current)
-    # 压缩完成：压缩前已推入的消息已被摘要折叠，压缩下界推进到压缩前的推送水位。
-    # 压缩后新推入的消息 `m:id > floor` 才确定仍在活跃上下文里（引用据此才精简）。
-    ctx.manager.advance_context_floor_to_watermark(*ctx.components, session_key=ctx.session_key)
-    return True
+    inflight = ctx.inflight if ctx.inflight is not None else _mcp.inflight
+    inflight_key = make_inflight_key(*ctx.components)
+    gate_held = False
+    if inflight is not None and hasattr(inflight, 'enter_maintenance_gate'):
+        inflight.enter_maintenance_gate(inflight_key, now_ms=int(ctx.now * 1000))
+        gate_held = True
+    try:
+        await ctx.client.idle_acp(session_key=ctx.session_key, action='compress', is_current=ctx.is_current)
+        # 压缩完成：压缩前已推入的消息已被摘要折叠，压缩下界推进到压缩前的推送水位。
+        # 压缩后新推入的消息 `m:id > floor` 才确定仍在活跃上下文里（引用据此才精简）。
+        ctx.manager.advance_context_floor_to_watermark(*ctx.components, session_key=ctx.session_key)
+        adapter_name, is_private, user_id, group_id = ctx.components
+        from ..handlers.message_turns import _MEMORY_FLUSH_TIMEOUT_SEC, flush_scope_memory
+        await flush_scope_memory(
+            session_key=ctx.session_key,
+            adapter_name=adapter_name,
+            is_private=is_private,
+            user_id=user_id,
+            group_id=group_id,
+            min_messages=1,
+            current_guard=ctx.is_current,
+            timeout_sec=_MEMORY_FLUSH_TIMEOUT_SEC,
+        )
+        return True
+    finally:
+        if gate_held and inflight is not None:
+            pending = inflight.exit_maintenance_gate(inflight_key)
+            if pending is not None:
+                from ..handlers.message_relay import _spawn_pending_refire
+                _spawn_pending_refire(inflight_key, pending, depth=1)
 
 
 def _disarm(ctx: IdleActionContext) -> None:
@@ -130,6 +171,7 @@ class IdleActionScanner:
         self._client = client if client is not None else acp_client
         self._actions = {spec.name: spec for spec in _BUILTINS}
         self._fail_until: dict[tuple[str, str], float] = {}
+        self._preflushed: set[tuple[str, float]] = set()
         self._sweeping = False
 
     def register_action(self, spec: IdleActionSpec) -> None:
@@ -172,6 +214,40 @@ class IdleActionScanner:
             return IdleActionRecord(ctx.internal_id, spec.name, ctx.components, ctx.session_key)
         return None
 
+    async def _run_t1_preflush(self, ctx: IdleActionContext, inflight) -> bool:
+        """T1 定时清理前 5 分钟预刷长期记忆；不解除 T1 武装，也不改变动作注册顺序。"""
+        mark = (ctx.session_key, ctx.last_activity)
+        inflight_key = make_inflight_key(*ctx.components)
+        gate_held = False
+        if inflight is not None and hasattr(inflight, 'enter_maintenance_gate'):
+            inflight.enter_maintenance_gate(inflight_key, now_ms=int(ctx.now * 1000))
+            gate_held = True
+        try:
+            adapter_name, is_private, user_id, group_id = ctx.components
+            from ..handlers.message_turns import _MEMORY_FLUSH_TIMEOUT_SEC, flush_scope_memory
+            flushed = await flush_scope_memory(
+                session_key=ctx.session_key,
+                adapter_name=adapter_name,
+                is_private=is_private,
+                user_id=user_id,
+                group_id=group_id,
+                min_messages=1,
+                current_guard=ctx.is_current,
+                timeout_sec=_MEMORY_FLUSH_TIMEOUT_SEC,
+            )
+            self._preflushed.add(mark)
+            return flushed
+        except Exception as exc:
+            logger.warning(f'[ACP 闲置] T1 清理前记忆预刷失败：{type(exc).__name__}')
+            self._preflushed.add(mark)
+            return False
+        finally:
+            if gate_held and inflight is not None:
+                pending = inflight.exit_maintenance_gate(inflight_key)
+                if pending is not None:
+                    from ..handlers.message_relay import _spawn_pending_refire
+                    _spawn_pending_refire(inflight_key, pending, depth=1)
+
     async def sweep(self, now: float | None = None) -> list[IdleActionRecord]:
         inflight = self._inflight if self._inflight is not None else _mcp.inflight
         if inflight is None or self._sweeping:
@@ -192,15 +268,21 @@ class IdleActionScanner:
             if not actions:
                 return []
             done = []
-            for internal, comp, key, last in self._manager.idle_snapshot():
+            snapshot = self._manager.idle_snapshot()
+            self._preflushed.intersection_update({(key, last) for _, _, key, last in snapshot})
+            for internal, comp, key, last in snapshot:
                 # Gemini 严格模式：只处理显式主人私聊，其他群/私聊的
                 # clear/compress/keepalive 一律跳过。
                 if strict and not (comp[1] and strict_master_allowed(comp[0], comp[2])):
                     continue
-                ctx = IdleActionContext(self._manager, cfg, internal, comp, key, last, now, self._client)
+                ctx = IdleActionContext(self._manager, cfg, internal, comp, key, last, now, self._client, inflight)
                 # Earlier actions in this sweep may have yielded to user turns.
                 if not ctx.is_current() or self._blocked(comp, inflight):
                     continue
+                if _t1_preflush_due(ctx) and (key, last) not in self._preflushed:
+                    await self._run_t1_preflush(ctx, inflight)
+                    if not ctx.is_current() or self._blocked(comp, inflight):
+                        continue
                 if record := await self._run_due(ctx, actions):
                     done.append(record)
             return done

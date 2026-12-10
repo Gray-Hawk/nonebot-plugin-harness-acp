@@ -181,32 +181,73 @@ async def handle_clear(bot: Bot, event: Event, matcher: Matcher):
     old_session_key = session_manager.get_session_key(
         adapter_name, target.private, user_id, group_id
     )
-    session_manager.clear_session(
-        adapter_name=adapter_name,
-        is_private=target.private,
-        user_id=user_id,
-        group_id=group_id,
-        cutoff_msg_id=cutoff_msg_id,
-    )
-    if _mcp.inflight is not None:
-        _mcp.inflight.advance_delivery_generation(
-            make_inflight_key(adapter_name, target.private, user_id, group_id),
-            session_manager.get_delivery_generation(adapter_name, target.private, user_id, group_id),
+    inflight_key = make_inflight_key(adapter_name, target.private, user_id, group_id)
+    inflight = _mcp.inflight
+    gate_held = False
+    if inflight is not None and hasattr(inflight, "enter_maintenance_gate"):
+        inflight.enter_maintenance_gate(
+            inflight_key, now_ms=int(time.time() * 1000), retire_pending=True,
         )
+        gate_held = True
+    try:
+        from .message_turns import _MEMORY_FLUSH_TIMEOUT_SEC, flush_scope_memory
 
-    # Rotate the NB mapping and fence IM before the first network await.
-    # A shared group reset does not grant the administrator's /stop privilege.
-    closed = await acp_client.clear_acp_session(
-        old_session_key, cancel=target.private or _is_admin(adapter_name, user_id),
-    )
-    reply = alconna.UniMessage(
-        "✅ 会话已重置，开始新的对话。" if closed else
-        "⚠️ 新对话已启用，但旧 ACP 会话的取消或分离未确认；不会恢复旧会话。"
-    )
-    if not target.private:
-        reply = alconna.UniMessage([alconna.At("user", user_id), "\n"]) + reply
+        # 记忆收集上界锁死在 /clear 到达瞬间，等小模型收集完再真正换代清场；全程不开信息闸。
+        if not target.private and cutoff_msg_id is not None:
+            extract_upto_id = max(0, cutoff_msg_id - 1)
+        elif _mcp.message_store is not None:
+            extract_upto_id = _mcp.message_store.max_message_id(
+                adapter_name,
+                None if target.private else group_id,
+                owner_user_id=user_id if target.private else None,
+            )
+        else:
+            extract_upto_id = None
+        if extract_upto_id is None or extract_upto_id > 0:
+            await flush_scope_memory(
+                session_key=old_session_key,
+                adapter_name=adapter_name,
+                is_private=target.private,
+                user_id=user_id,
+                group_id=group_id,
+                min_messages=1,
+                upto_id=extract_upto_id,
+                timeout_sec=_MEMORY_FLUSH_TIMEOUT_SEC,
+            )
 
-    await reply.send(target=target, bot=bot)
+        session_manager.clear_session(
+            adapter_name=adapter_name,
+            is_private=target.private,
+            user_id=user_id,
+            group_id=group_id,
+            cutoff_msg_id=cutoff_msg_id,
+        )
+        if inflight is not None:
+            inflight.advance_delivery_generation(
+                inflight_key,
+                session_manager.get_delivery_generation(adapter_name, target.private, user_id, group_id),
+                promote_maintenance=True,
+            )
+
+        # Rotate the NB mapping and fence IM before the first network await.
+        # A shared group reset does not grant the administrator's /stop privilege.
+        closed = await acp_client.clear_acp_session(
+            old_session_key, cancel=target.private or _is_admin(adapter_name, user_id),
+        )
+        reply = alconna.UniMessage(
+            "✅ 会话已重置，开始新的对话。" if closed else
+            "⚠️ 新对话已启用，但旧 ACP 会话的取消或分离未确认；不会恢复旧会话。"
+        )
+        if not target.private:
+            reply = alconna.UniMessage([alconna.At("user", user_id), "\n"]) + reply
+
+        await reply.send(target=target, bot=bot)
+    finally:
+        if gate_held and inflight is not None:
+            pending = inflight.exit_maintenance_gate(inflight_key)
+            if pending is not None:
+                from .message_relay import _spawn_pending_refire
+                _spawn_pending_refire(inflight_key, pending, depth=1)
 
 
 # --- /delay、/resume(会话定时清理超控,本部署新增) ---

@@ -147,7 +147,147 @@ async def _pull_memory_sources(service, scope, sources, current):
             logger.warning(f'[ACP] Memory ingest unavailable ({type(exc).__name__})')
 
 
-def _schedule_memory_ingest(*, result, natural, scope, message_id=None):
+_MEMORY_BATCH_THRESHOLD = 300
+_MEMORY_FLUSH_TIMEOUT_SEC = 60.0
+_memory_flushing: set[str] = set()
+
+
+def _resolve_memory_after_id(service, key: str, scope: str) -> int:
+    """取本会话与本业务域跨世代已提交游标的最大值；未启动或桩对象安全回落 0。"""
+    getter = getattr(service, 'get_cursor_row_id', None)
+    session_cursor = getter(key) if callable(getter) else None
+    scope_getter = getattr(service, 'get_scope_cursor_row_id', None)
+    scope_cursor = scope_getter(scope) if callable(scope_getter) else None
+    return max(
+        session_cursor if isinstance(session_cursor, int) else 0,
+        scope_cursor if isinstance(scope_cursor, int) else 0,
+    )
+
+
+async def flush_scope_memory(
+    *,
+    session_key: str,
+    adapter_name: str,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+    min_messages: int = 1,
+    upto_id: int | None = None,
+    current_guard=None,
+    extra_sources=(),
+    timeout_sec: float | None = None,
+) -> bool:
+    """按游标增量提炼本 scope 未归档消息；可由 /clear、/compact、自动压缩与攒批共用。
+
+    同步快路径：当记忆关闭、服务未启动或未达门槛条数时零 await 立即返回 False，
+    保证 /clear 在无待提炼消息时同步推进世代，不引入额外事件循环让出。
+    """
+    if not getattr(plugin_config, 'agent_memory_enabled', False):
+        return False
+    service = _memory_service()
+    if not service.started:
+        return False
+    scope = make_scope_key(adapter_name, is_private, user_id, group_id)
+    store = _mcp.message_store
+    key = f'nb-transcript:{session_key}' if session_key else ''
+
+    if extra_sources:
+        guard = current_guard if current_guard is not None else (lambda: True)
+        work = _pull_memory_sources(service, scope, extra_sources, guard)
+        try:
+            if timeout_sec is not None:
+                await asyncio.wait_for(work, timeout=timeout_sec)
+            else:
+                await work
+        except asyncio.TimeoutError:
+            logger.warning(f'[ACP] Memory flush timed out after {timeout_sec}s (scope={scope})')
+            return False
+        except Exception as exc:
+            logger.warning(f'[ACP] Memory flush unavailable ({type(exc).__name__})')
+            return False
+        if store is not None and key and hasattr(service, 'advance_cursor_only'):
+            after_id = _resolve_memory_after_id(service, key, scope)
+            max_id = store.max_message_id(
+                adapter_name,
+                None if is_private else group_id,
+                owner_user_id=user_id if is_private else None,
+            )
+            if max_id is not None and max_id > after_id:
+                try:
+                    await service.advance_cursor_only(key, logical_scope=scope, last_row_id=max_id)
+                except Exception as exc:
+                    logger.warning(f'[ACP] Memory cursor sync unavailable ({type(exc).__name__})')
+        return True
+
+    if store is None or not key or key in _memory_flushing:
+        return False
+    after_id = _resolve_memory_after_id(service, key, scope)
+    if upto_id is not None and upto_id <= after_id:
+        return False
+    count = store.count_scope_rows_after(
+        adapter_name,
+        None if is_private else group_id,
+        owner_user_id=user_id if is_private else None,
+        after_id=after_id,
+        upto_id=upto_id,
+    )
+    if count <= 0 or count < min_messages:
+        return False
+
+    from ..memory.acp_sources import CurrentSource, scope_batch_rows
+
+    source, max_row_id, _raw_count = scope_batch_rows(
+        store,
+        key=key,
+        adapter=adapter_name,
+        is_private=is_private,
+        user_id=user_id,
+        group_id=group_id,
+        after_id=after_id,
+        upto_id=upto_id,
+    )
+    if max_row_id is None:
+        return False
+
+    _memory_flushing.add(key)
+    try:
+        if source is None:
+            advance = getattr(service, 'advance_cursor_only', None)
+            if callable(advance):
+                coro = advance(key, logical_scope=scope, last_row_id=max_row_id)
+                if timeout_sec is not None:
+                    await asyncio.wait_for(coro, timeout=timeout_sec)
+                else:
+                    await coro
+            return True
+        wrapped = CurrentSource(source, current_guard) if current_guard is not None else source
+        coro = service.ingest_session(key, logical_scope=scope, source=wrapped)
+        if timeout_sec is not None:
+            await asyncio.wait_for(coro, timeout=timeout_sec)
+        else:
+            await coro
+        return True
+    except asyncio.TimeoutError:
+        logger.warning(f'[ACP] Memory flush timed out after {timeout_sec}s (scope={scope} key={key})')
+        return False
+    except Exception as exc:
+        logger.warning(f'[ACP] Memory flush unavailable ({type(exc).__name__})')
+        return False
+    finally:
+        _memory_flushing.discard(key)
+
+
+def _schedule_memory_ingest(
+    *,
+    result,
+    natural,
+    scope,
+    message_id=None,
+    adapter_name: str | None = None,
+    is_private: bool | None = None,
+    user_id: str | None = None,
+    group_id: str | None = None,
+):
     if not natural or not getattr(plugin_config, 'agent_memory_enabled', False):
         return
     tracker = _mcp.delivery_ledger
@@ -163,13 +303,43 @@ def _schedule_memory_ingest(*, result, natural, scope, message_id=None):
         if row is None or row['scope_key'] != scope or not current():
             return
         sources = result.acp_memory_sources
-        if not sources and row['transport'] == 'standard':
-            from ..memory.acp_sources import committed_rows
-            key = f"nb-transcript:{row['session_key']}"
-            if source := committed_rows(_mcp.message_store, key, scope, message_id):
-                sources = ((key, source),)
         if sources:
             spawn_bg_task(_pull_memory_sources(service, scope, sources, current), name='acp-memory-ingest')
+            return
+        if row['transport'] != 'standard':
+            return
+        session_key = row['session_key']
+        if adapter_name is not None and is_private is not None and user_id is not None:
+            store = _mcp.message_store
+            key = f'nb-transcript:{session_key}'
+            if store is None or key in _memory_flushing:
+                return
+            after_id = _resolve_memory_after_id(service, key, scope)
+            pending_count = store.count_scope_rows_after(
+                adapter_name,
+                None if is_private else group_id,
+                owner_user_id=user_id if is_private else None,
+                after_id=after_id,
+            )
+            if pending_count < _MEMORY_BATCH_THRESHOLD:
+                return
+            spawn_bg_task(
+                flush_scope_memory(
+                    session_key=session_key,
+                    adapter_name=adapter_name,
+                    is_private=is_private,
+                    user_id=user_id,
+                    group_id=group_id,
+                    min_messages=_MEMORY_BATCH_THRESHOLD,
+                    current_guard=current,
+                ),
+                name='acp-memory-ingest',
+            )
+            return
+        from ..memory.acp_sources import committed_rows
+        key = f"nb-transcript:{session_key}"
+        if source := committed_rows(_mcp.message_store, key, scope, message_id):
+            spawn_bg_task(_pull_memory_sources(service, scope, ((key, source),), current), name='acp-memory-ingest')
     except Exception as exc:
         logger.warning(f'[ACP] Memory ingest could not be queued ({type(exc).__name__})')
 
@@ -654,46 +824,75 @@ def _build_stream_deliverer(
 async def run_native_slash(*, bot, target, client, route, session_key, source_event_id, text, name):
     adapter, private, user, group = route
     generation = _current_delivery_generation(*route)
-    result = await client.chat(
-        text=text, session_key=session_key, bot_self_id=str(bot.self_id),
-        adapter_name=adapter, is_private=private, user_id=user, group_id=group,
-        expect_structured=True, acp_native_command=name, delivery_generation=generation,
-        source_event_id=source_event_id,
-    )
-    if (result.is_interrupted or result.is_stale_generation
-            or generation != _current_delivery_generation(*route)):
-        return
-    if result.parse_failed:
-        await send_text_with_media(bot=bot, target=target, adapter_name=adapter, media_urls=[],
-                                   text=result.user_notice or 'ACP 命令失败或结果未确认；不会自动重试。')
-        return
-    _schedule_memory_ingest(result=result, natural=True, scope=make_scope_key(*route))
-    pairs = delivery_plan.units_from_decisions(result.terminal_decisions)
-    if not pairs:
-        _settle(result, 'silent', 'empty_output')
-        return
-    contexts = _observed_terminal_contexts(result, pairs, mode='native_slash', group_id=group)
-    if contexts is None:
-        return
-    pacer = _SegmentPacer(load_chat_config().reply_segment_interval_sec,
-                          lambda: generation == _current_delivery_generation(*route))
-    for index, ((_, unit), delivery) in enumerate(zip(pairs, contexts, strict=True)):
-        if not await pacer.before_segment():
+    is_compact = name in ('compact', 'compress')
+    inflight_key = make_inflight_key(*route)
+    inflight = _mcp.inflight
+    gate_held = False
+    if is_compact and inflight is not None and hasattr(inflight, 'enter_maintenance_gate'):
+        inflight.enter_maintenance_gate(inflight_key, now_ms=_now_ms())
+        gate_held = True
+    try:
+        result = await client.chat(
+            text=text, session_key=session_key, bot_self_id=str(bot.self_id),
+            adapter_name=adapter, is_private=private, user_id=user, group_id=group,
+            expect_structured=True, acp_native_command=name, delivery_generation=generation,
+            source_event_id=source_event_id,
+        )
+        if (result.is_interrupted or result.is_stale_generation
+                or generation != _current_delivery_generation(*route)):
             return
-        sent = await _send_terminal_primary(result, index, unit, bot=bot, target=target,
-                                            adapter_name=adapter, delivery=delivery)
-        if not pacer.is_current():
+        if result.parse_failed:
+            await send_text_with_media(bot=bot, target=target, adapter_name=adapter, media_urls=[],
+                                       text=result.user_notice or 'ACP 命令失败或结果未确认；不会自动重试。')
             return
-        if sent:
-            pacer.sent()
-        _finish_history(result, sent, wrote_history=False, component_id=_history_component(index))
-        files = await send_local_files(bot=bot, target=target, file_paths=list(unit['file_paths']), adapter_name=adapter,
-                                      component_prefix=_batch_file_prefix(index), delivery=delivery)
-        if not pacer.is_current():
+        if is_compact:
+            await flush_scope_memory(
+                session_key=session_key,
+                adapter_name=adapter,
+                is_private=private,
+                user_id=user,
+                group_id=group,
+                min_messages=1,
+                current_guard=lambda: generation == _current_delivery_generation(*route),
+                extra_sources=result.acp_memory_sources,
+                timeout_sec=_MEMORY_FLUSH_TIMEOUT_SEC,
+            )
+        else:
+            _schedule_memory_ingest(
+                result=result, natural=True, scope=make_scope_key(*route),
+                adapter_name=adapter, is_private=private, user_id=user, group_id=group,
+            )
+        pairs = delivery_plan.units_from_decisions(result.terminal_decisions)
+        if not pairs:
+            _settle(result, 'silent', 'empty_output')
             return
-        if files:
-            pacer.sent()
-    _finalize_delivery(result)
+        contexts = _observed_terminal_contexts(result, pairs, mode='native_slash', group_id=group)
+        if contexts is None:
+            return
+        pacer = _SegmentPacer(load_chat_config().reply_segment_interval_sec,
+                              lambda: generation == _current_delivery_generation(*route))
+        for index, ((_, unit), delivery) in enumerate(zip(pairs, contexts, strict=True)):
+            if not await pacer.before_segment():
+                return
+            sent = await _send_terminal_primary(result, index, unit, bot=bot, target=target,
+                                                adapter_name=adapter, delivery=delivery)
+            if not pacer.is_current():
+                return
+            if sent:
+                pacer.sent()
+            _finish_history(result, sent, wrote_history=False, component_id=_history_component(index))
+            files = await send_local_files(bot=bot, target=target, file_paths=list(unit['file_paths']), adapter_name=adapter,
+                                          component_prefix=_batch_file_prefix(index), delivery=delivery)
+            if not pacer.is_current():
+                return
+            if files:
+                pacer.sent()
+        _finalize_delivery(result)
+    finally:
+        if gate_held and inflight is not None:
+            pending = inflight.exit_maintenance_gate(inflight_key)
+            if pending is not None:
+                _spawn_pending_refire(inflight_key, pending, depth=1)
 
 
 async def _finish_relay(result, deferred_relay, *, key, delivery_generation=None, **route):
@@ -926,9 +1125,12 @@ async def _run_passive_turn(
                 is_private=True,
             )
 
-    _schedule_memory_ingest(result=result, natural=natural,
-                            message_id=input_kwargs.get('acp_message_id'),
-                            scope=make_scope_key(adapter_name, is_private, user_id, group_id))
+    _schedule_memory_ingest(
+        result=result, natural=natural,
+        message_id=input_kwargs.get('acp_message_id'),
+        scope=make_scope_key(adapter_name, is_private, user_id, group_id),
+        adapter_name=adapter_name, is_private=is_private, user_id=user_id, group_id=group_id,
+    )
 
     # 阶段3b:turn 被主动终止,硬静默(同 reactive 分支注释)。
     if result.is_interrupted:
@@ -1365,9 +1567,12 @@ async def _run_reactive_turn(
         stream_callback=_live_deliver,
     )
 
-    _schedule_memory_ingest(result=result, natural=natural,
-                            message_id=input_kwargs.get('acp_message_id'),
-                            scope=make_scope_key(adapter_name, False, user_id, group_id))
+    _schedule_memory_ingest(
+        result=result, natural=natural,
+        message_id=input_kwargs.get('acp_message_id'),
+        scope=make_scope_key(adapter_name, False, user_id, group_id),
+        adapter_name=adapter_name, is_private=False, user_id=user_id, group_id=group_id,
+    )
 
     # Failed admission must not move the context watermark.
     if new_watermark is not None and not (result.is_transport_error or result.is_local_refusal
@@ -1786,4 +1991,5 @@ from .message_feedback import (
 from .message_relay import (
     _handle_passive_path,
     _handle_reactive_path,
+    _spawn_pending_refire,
 )

@@ -515,6 +515,18 @@ class MemoryStore:
             updated_at=float(row["updated_at"]),
         )
 
+    def max_scope_cursor(self, logical_scope: str, *, prefix: str = "nb-transcript:") -> int | None:
+        """读取同一业务域跨世代已提交的最大回采游标 row_id；无记录返回 None。"""
+        with self._lock:
+            row = self._db().execute(
+                "SELECT MAX(last_row_id) AS m FROM ingestion_cursors "
+                "WHERE logical_scope = ? AND session_id LIKE ?",
+                (str(logical_scope), f"{prefix}%"),
+            ).fetchone()
+        if row is None or row["m"] is None:
+            return None
+        return int(row["m"])
+
     # ---------------------------------------------------------------- facts
     def _row_to_fact(self, row: Any) -> Fact:
         return Fact(

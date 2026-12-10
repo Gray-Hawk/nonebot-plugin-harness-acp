@@ -560,6 +560,62 @@ class MessageStore:
             return None
         return int(row["m"]) if row["m"] is not None else 0
 
+    def count_scope_rows_after(
+        self,
+        adapter: str,
+        group_id: str | None,
+        *,
+        owner_user_id: str | None = None,
+        after_id: int = 0,
+        upto_id: int | None = None,
+    ) -> int:
+        """统计本会话在 after_id 之后（可选 <= upto_id）的新消息行数。"""
+        try:
+            where, params = self._scope_where(adapter, group_id, owner_user_id)
+            where += " AND id > ?"
+            params.append(int(after_id))
+            if upto_id is not None:
+                where += " AND id <= ?"
+                params.append(int(upto_id))
+            row = self._conn.execute(
+                f"SELECT COUNT(*) AS c FROM messages WHERE {where}", params
+            ).fetchone()
+        except (ValueError, sqlite3.Error) as exc:
+            logger.warning(f"[message_store] count_scope_rows_after failed ({type(exc).__name__})")
+            return 0
+        return int(row["c"]) if row is not None and row["c"] is not None else 0
+
+    def get_scope_rows_after(
+        self,
+        adapter: str,
+        group_id: str | None,
+        *,
+        owner_user_id: str | None = None,
+        after_id: int = 0,
+        upto_id: int | None = None,
+        limit: int = 1000,
+    ) -> list[tuple[int, str, str, bool]]:
+        """按 id 升序返回本会话在 after_id 之后（可选 <= upto_id）的 (id, user_id, content, is_bot)。"""
+        try:
+            where, params = self._scope_where(adapter, group_id, owner_user_id)
+            where += " AND id > ?"
+            params.append(int(after_id))
+            if upto_id is not None:
+                where += " AND id <= ?"
+                params.append(int(upto_id))
+            params.append(max(1, int(limit)))
+            rows = self._conn.execute(
+                f"SELECT id, user_id, content, is_bot FROM messages WHERE {where} ORDER BY id ASC LIMIT ?",
+                params,
+            ).fetchall()
+        except (ValueError, sqlite3.Error) as exc:
+            logger.warning(f"[message_store] get_scope_rows_after failed ({type(exc).__name__})")
+            return []
+        return [
+            (int(r["id"]), str(r["user_id"] or ""), str(r["content"] or ""), bool(r["is_bot"]))
+            for r in rows
+        ]
+
     def quoted_media_facts(
         self,
         adapter: str,

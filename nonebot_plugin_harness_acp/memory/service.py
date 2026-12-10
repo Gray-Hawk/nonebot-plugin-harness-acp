@@ -745,6 +745,36 @@ class MemoryService:
             self._index_delete_results.popitem(last=False)
 
     # ---------------------------------------------------------------- ingest
+    def get_cursor_row_id(self, session_key: str) -> int | None:
+        """读取本逻辑会话已提交的回采游标 row_id；未启动或尚无游标返回 None。"""
+        if not self._started or self._store is None:
+            return None
+        row = self._store.get_cursor(session_key)
+        return int(row.last_row_id) if row is not None else None
+
+    def get_scope_cursor_row_id(self, logical_scope: str) -> int | None:
+        """读取同一业务域跨世代已提交的最大回采游标 row_id；未启动或无记录返回 None。"""
+        if not self._started or self._store is None:
+            return None
+        return self._store.max_scope_cursor(logical_scope)
+
+    async def advance_cursor_only(
+        self,
+        session_key: str,
+        *,
+        logical_scope: str,
+        last_row_id: int,
+    ) -> None:
+        """本批全是表情／空白无可抽取文本时，只推进游标、零模型调用。"""
+        if not self._started or self._store is None:
+            return
+        await self._submit(
+            self._store.advance_cursor,
+            session_key,
+            logical_scope=logical_scope,
+            last_row_id=int(last_row_id),
+        )
+
     async def ingest_session(
         self,
         session_key: str,
