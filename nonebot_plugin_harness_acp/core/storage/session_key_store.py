@@ -35,6 +35,7 @@ _SCHEMA_STATEMENTS = [
         keepalive_last REAL  NOT NULL DEFAULT 0,
         push_watermark_key TEXT,
         push_watermark INTEGER,
+        push_watermark_is_cutoff INTEGER NOT NULL DEFAULT 0,
         context_floor_key TEXT,
         context_floor_msg_id INTEGER
     )
@@ -44,6 +45,17 @@ _SCHEMA_STATEMENTS = [
     """
     CREATE TABLE IF NOT EXISTS idle_paused (
         internal_id  TEXT    PRIMARY KEY
+    )
+    """,
+    # ACP 上游会话绑定：NB 的 session_key → 上游 acp_session_id + systemPrompt 哈希。
+    # 只存「哪个 NB 会话接着哪个上游会话」，不存对话内容、不存任何凭据；
+    # 与 session_keys 同库（唯一持久库），session_key 一换代（/clear 的 -gN）即失效。
+    """
+    CREATE TABLE IF NOT EXISTS acp_session_bindings (
+        session_key    TEXT PRIMARY KEY,
+        acp_session_id TEXT NOT NULL,
+        system_hash    TEXT NOT NULL DEFAULT '',
+        updated_at     REAL NOT NULL
     )
     """,
 ]
@@ -63,6 +75,9 @@ _IDLE_STATE_COLUMNS: tuple[tuple[str, str], ...] = (
 _CONTEXT_STATE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("push_watermark_key", "TEXT"),
     ("push_watermark", "INTEGER"),
+    # 该水位是不是群聊 `/clear` 写下的截断锚点（不是“已推过历史”的水位）。
+    # 与水位同一行同一代；旧库补列后默认 0，等价“普通历史水位”。
+    ("push_watermark_is_cutoff", "INTEGER NOT NULL DEFAULT 0"),
     ("context_floor_key", "TEXT"),
     ("context_floor_msg_id", "INTEGER"),
 )
@@ -316,14 +331,17 @@ class SessionKeyStore:
 
     # --- 增量推送水位与压缩下界（与 session key 绑代） ---
 
-    def load_context_states(self) -> dict[str, tuple[str | None, int | None, str | None, int | None]]:
-        """返回 internal_id → （水位 key、水位、下界 key、下界）。
+    def load_context_states(
+        self,
+    ) -> dict[str, tuple[str | None, int | None, bool, str | None, int | None]]:
+        """返回 internal_id → （水位 key、水位、是否 `/clear` 锚点、下界 key、下界）。
 
         读失败返回空表：退化后边界未知，引用一律保守回退完整引文。
         """
         try:
             rows = self._conn.execute(
                 "SELECT internal_id, push_watermark_key, push_watermark,"
+                " push_watermark_is_cutoff,"
                 " context_floor_key, context_floor_msg_id FROM session_keys"
             ).fetchall()
         except Exception as exc:
@@ -333,18 +351,26 @@ class SessionKeyStore:
             r["internal_id"]: (
                 r["push_watermark_key"],
                 None if r["push_watermark"] is None else int(r["push_watermark"]),
+                bool(r["push_watermark_is_cutoff"]),
                 r["context_floor_key"],
                 None if r["context_floor_msg_id"] is None else int(r["context_floor_msg_id"]),
             )
             for r in rows
         }
 
-    def set_push_watermark(self, internal_id: str, session_key: str, value: int | None) -> None:
-        """写本代会话的水位；key 一起落库，换代后读回即作废。"""
+    def set_push_watermark(self, internal_id: str, session_key: str, value: int | None,
+                           *, is_cutoff: bool = False) -> None:
+        """写本代会话的水位；key 一起落库，换代后读回即作废。
+
+        ``is_cutoff`` 只对群聊 `/clear` 写下的截断锚点为真：它跨重启读回后恢复
+        “``> cutoff`` 才是新会话”的语义；普通推进／清场一律写假。
+        """
         try:
             self._conn.execute(
-                "UPDATE session_keys SET push_watermark_key=?, push_watermark=? WHERE internal_id=?",
-                (session_key, None if value is None else int(value), internal_id),
+                "UPDATE session_keys SET push_watermark_key=?, push_watermark=?,"
+                " push_watermark_is_cutoff=? WHERE internal_id=?",
+                (session_key, None if value is None else int(value),
+                 1 if is_cutoff else 0, internal_id),
             )
         except Exception as exc:
             _log_store_failure("持久化推送水位", exc, f" ({internal_id})")
@@ -358,6 +384,49 @@ class SessionKeyStore:
             )
         except Exception as exc:
             _log_store_failure("持久化压缩下界", exc, f" ({internal_id})")
+
+    # --- 上游 ACP 会话绑定（session_key → acp_session_id） ---
+
+    def load_acp_bindings(self) -> dict[str, tuple[str, str]]:
+        """返回 session_key → (acp_session_id, system_hash)。读失败返回空表。
+
+        空表等价「没有任何可恢复的上游会话」：调用方只按既有 sidecar 新建
+        （绝不猜一个 session_id 去 resume）。
+        """
+        try:
+            rows = self._conn.execute(
+                "SELECT session_key, acp_session_id, system_hash FROM acp_session_bindings"
+            ).fetchall()
+        except Exception as exc:
+            _log_store_failure("读取 ACP 会话绑定", exc, ",本次按无绑定处理")
+            return {}
+        return {
+            r["session_key"]: (r["acp_session_id"], r["system_hash"] or "")
+            for r in rows
+            if r["acp_session_id"]
+        }
+
+    def put_acp_binding(self, session_key: str, acp_session_id: str, system_hash: str,
+                        *, now: float) -> None:
+        """写一条 NB 会话 → 上游 ACP 会话的绑定（同库，无第二数据库、无凭据）。"""
+        try:
+            self._conn.execute(
+                "INSERT INTO acp_session_bindings (session_key, acp_session_id, system_hash, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(session_key) DO UPDATE SET "
+                "acp_session_id=excluded.acp_session_id, system_hash=excluded.system_hash, "
+                "updated_at=excluded.updated_at",
+                (session_key, acp_session_id, system_hash or "", now),
+            )
+        except Exception as exc:
+            _log_store_failure("持久化 ACP 会话绑定", exc, f" ({session_key[:24]}…)")
+
+    def drop_acp_binding(self, session_key: str) -> None:
+        """``/clear`` 换代或会话关闭时删掉绑定；删不掉只降级（旧 key 已不可达）。"""
+        try:
+            self._conn.execute("DELETE FROM acp_session_bindings WHERE session_key=?", (session_key,))
+        except Exception as exc:
+            _log_store_failure("清理 ACP 会话绑定", exc, f" ({session_key[:24]}…)")
 
     # --- 会话域一次性归一(此后互切不再改库)---
 

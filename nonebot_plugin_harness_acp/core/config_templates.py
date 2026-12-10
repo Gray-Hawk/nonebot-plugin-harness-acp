@@ -173,40 +173,54 @@ ENV_SPEC: list[tuple[str, Any, str, list[str]]] = [
         "AGENT_ACP_BACKEND", "", "str",
         [
             "必填，显式指定 ACP 后端传输类型，不设默认值：",
-            "standard = 标准 ACP v2 WebSocket 服务；standard_stdio = 本地启动 ACP 子进程（支持 v2／v1）。",
+            "standard = 标准 ACP v2 WebSocket 服务；standard_stdio = 本地启动 ACP 子进程（支持 v2／v1）；",
+            "agy_stdio = 本地 Antigravity CLI（agy acp）独立适配器：ACP v1 基础能力 + 适配器扩展（流式 §／steer／set_model）。",
             "重启生效。",
         ],
     ),
     (
         "AGENT_ACP_URL", "", "str",
         [
-            "ACP WebSocket 服务地址（仅 standard 模式使用，如 ws://127.0.0.1:8080/acp；standard_stdio 留空）。",
+            "ACP WebSocket 服务地址（仅 standard 模式使用，如 ws://127.0.0.1:8080/acp；standard_stdio／agy_stdio 留空）。",
             "仅本机回环地址允许使用 ws://，远程主机必须使用 wss://。重启生效。",
         ],
     ),
     (
         "AGENT_ACP_CWD", "/", "str",
         [
-            "传递给 Agent 会话的绝对工作目录路径，启动新会话时作为 cwd 参数发送。重启生效。",
+            "传递给 Agent 会话的绝对工作目录路径（standard_stdio／agy_stdio 同时是子进程 cwd），启动新会话时作为 cwd 参数发送。重启生效。",
         ],
     ),
     (
         "AGENT_ACP_BEARER", "", "str",
         [
             "ACP WebSocket 鉴权 Bearer 凭据：",
-            "远程 standard 必填，本机回环 standard 可留空，standard_stdio 必须留空。重启生效。",
+            "远程 standard 必填，本机回环 standard 可留空，standard_stdio／agy_stdio 必须留空。重启生效。",
         ],
     ),
     (
         "AGENT_ACP_ARGV", [], "list",
         [
-            "ACP 子进程启动命令（仅 standard_stdio 使用）：JSON 字符串数组，首项为可执行文件绝对路径，直接执行不经 shell。重启生效。",
+            "ACP 子进程启动命令（standard_stdio／agy_stdio 使用）：JSON 字符串数组，首项为可执行文件绝对路径，直接执行不经 shell。",
+            "agy_stdio 形如 [\"/path/to/agy\", \"acp\", \"--process-per-session\"]。重启生效。",
         ],
     ),
     (
         "AGENT_ACP_ENV", {}, "dict",
         [
-            "ACP 子进程附加环境变量（仅 standard_stdio 使用）：JSON 对象映射；建议为 Agent 隔离独立 HOME 与凭据环境。重启生效。",
+            "ACP 子进程附加环境变量（standard_stdio／agy_stdio 使用）：JSON 对象映射；建议为 Agent 隔离独立 HOME 与凭据环境。重启生效。",
+        ],
+    ),
+    (
+        "AGENT_ACP_MODEL", "", "str",
+        [
+            "agy_stdio 的模型 id：经已实测的 session/set_model 选择，必须是对端 session/new 广告过的模型；留空用对端默认。不写死模型名，重启生效。",
+        ],
+    ),
+    (
+        "AGENT_ACP_AGENT", "", "str",
+        [
+            "agy_stdio 的人设名：作为 agy 命令行 `--agent <name>` 传入；留空用官方默认 agent。重启生效。",
         ],
     ),
     (

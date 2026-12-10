@@ -29,13 +29,17 @@ class Config(BaseModel):
     agent_api_timeout: int = Field(default=300, alias="agent_api_timeout")
     """AGENT_API_TIMEOUT：单次上游请求超时秒数。"""
 
-    agent_acp_backend: Literal["standard", "standard_stdio"] | None = Field(None, alias="agent_acp_backend")
+    agent_acp_backend: Literal["standard", "standard_stdio", "agy_stdio"] | None = Field(None, alias="agent_acp_backend")
     agent_acp_url: str = Field("", alias="agent_acp_url")
     agent_acp_cwd: str = Field("/", alias="agent_acp_cwd")
     agent_acp_bearer: SecretStr = Field(default=SecretStr(""), alias="agent_acp_bearer")
     agent_acp_argv: list[str] = Field(default_factory=list, alias="agent_acp_argv")
     agent_acp_env: dict[str, SecretStr] = Field(default_factory=dict, alias="agent_acp_env")
     agent_acp_elicitation_form: bool = Field(False, alias="agent_acp_elicitation_form")
+    agent_acp_model: str = Field("", alias="agent_acp_model")
+    """AGY 适配器：模型 id（空串 = 对端默认模型；不写死模型名）。"""
+    agent_acp_agent: str = Field("", alias="agent_acp_agent")
+    """AGY 适配器：`agy` 的 `--agent` 名（空串 = 官方默认 agent）。"""
     compat_mode: bool = Field(False, alias="agent_acp_compat_mode")
     compat_include: list[CompatField] = Field(default_factory=lambda: list(COMPAT_FIELDS), alias="agent_acp_compat_include")
 
@@ -60,12 +64,13 @@ class Config(BaseModel):
         if self.agent_acp_backend is None:
             if (self.agent_acp_url or self.agent_acp_bearer.get_secret_value()
                     or self.agent_acp_argv or self.agent_acp_env or self.agent_acp_elicitation_form
+                    or self.agent_acp_model or self.agent_acp_agent
                     or self.agent_memory_enabled or self.agent_mcp_enabled):
                 raise ValueError("AGENT_ACP_BACKEND is required when ACP or its services are configured")
             return self
-        if self.agent_acp_backend == "standard_stdio":
+        if self.agent_acp_backend in ("standard_stdio", "agy_stdio"):
             if self.agent_acp_url or self.agent_acp_bearer.get_secret_value():
-                raise ValueError("standard_stdio does not use AGENT_ACP_URL or AGENT_ACP_BEARER")
+                raise ValueError(f"{self.agent_acp_backend} does not use AGENT_ACP_URL or AGENT_ACP_BEARER")
             if (not self.agent_acp_argv or not Path(self.agent_acp_argv[0]).is_absolute()
                     or any(not a or "\x00" in a for a in self.agent_acp_argv)):
                 raise ValueError("AGENT_ACP_ARGV must be a JSON argv array with an absolute executable")
@@ -76,9 +81,20 @@ class Config(BaseModel):
             if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or "\x00" in v.get_secret_value()
                    for k, v in self.agent_acp_env.items()):
                 raise ValueError("Invalid AGENT_ACP_ENV entry")
+            if self.agent_acp_backend == "agy_stdio":
+                if self.agent_acp_elicitation_form:
+                    # AGY 1.5.27 不广告 elicitation/form 能力：开启就是误导运行期。
+                    raise ValueError("agy_stdio does not support AGENT_ACP_ELICITATION_FORM")
+                if "\x00" in self.agent_acp_model or "\x00" in self.agent_acp_agent:
+                    # AGENT_ACP_AGENT 最终进 subprocess argv：NUL 无法传给 execve。
+                    raise ValueError("AGENT_ACP_MODEL / AGENT_ACP_AGENT must not contain NUL")
+                return self
+            if self.agent_acp_model or self.agent_acp_agent:
+                raise ValueError("AGENT_ACP_MODEL / AGENT_ACP_AGENT require AGENT_ACP_BACKEND=agy_stdio")
             return self
-        if self.agent_acp_argv or self.agent_acp_env or self.agent_acp_elicitation_form:
-            raise ValueError("ACP stdio options require AGENT_ACP_BACKEND=standard_stdio")
+        if (self.agent_acp_argv or self.agent_acp_env or self.agent_acp_elicitation_form
+                or self.agent_acp_model or self.agent_acp_agent):
+            raise ValueError("ACP stdio options require AGENT_ACP_BACKEND=standard_stdio or agy_stdio")
         path = "/acp"
         try:
             url = urlsplit(self.agent_acp_url)
@@ -105,13 +121,13 @@ plugin_config = get_plugin_config(Config)
 
 def acp_backend(settings=None) -> str:
     backend = getattr(plugin_config if settings is None else settings, "agent_acp_backend", None)
-    if backend not in ("standard", "standard_stdio"):
-        raise ValueError("AGENT_ACP_BACKEND must be standard or standard_stdio")
+    if backend not in ("standard", "standard_stdio", "agy_stdio"):
+        raise ValueError("AGENT_ACP_BACKEND must be standard, standard_stdio or agy_stdio")
     return backend
 
 
 def section_reply_enabled(settings=None) -> bool:
-    return acp_backend(settings) in ("standard", "standard_stdio")
+    return acp_backend(settings) in ("standard", "standard_stdio", "agy_stdio")
 
 
 

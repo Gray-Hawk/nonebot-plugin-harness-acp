@@ -8,6 +8,7 @@ No process-wide registry, persistence, replay, or side effects at tool time.
 
 from __future__ import annotations
 
+import json
 import threading
 from collections import deque
 from typing import Any
@@ -38,6 +39,9 @@ ANCHOR_CONTROL_FIELDS: tuple[str, ...] = (
 
 # Name of the MCP control registration tool.
 CONTROL_TOOL_NAME = "submit_control"
+
+# AGY／标准 MCP 的统一入口工具名：控制工具经它转发，工具名在 rawInput.ToolName 里。
+MCP_ENTRY_TOOL_NAME = "call_mcp_tool"
 
 # 队列上限：控制只是增强，积压就丢最旧的（丢控制不丢正文）。
 MAX_PENDING_CONTROLS = 8
@@ -234,9 +238,36 @@ def is_control_tool_payload(payload: Any) -> bool:
 
     上游的工具名可能带 MCP 前缀（namespace/`__` 分隔），所以按末段比对；
     控制工具不是工作工具，绝不参与封批。
+
+    AGY 的真机形态是统一入口 ``call_mcp_tool`` + ``rawInput.ToolName``；回执帧也
+    可能在 ``rawOutput``（JSON 字符串或 dict）里复用同一三元组，两种都认，否则回执
+    既看不到起点也配不上终点。``ToolName`` 只在**没有工具名**或工具名就是 MCP 统一
+    入口时才有意义：``name=read_file`` 的 ``rawOutput`` 里碰巧出现 ``submit_control``
+    字样（例如读到的工具清单）不是控制回执。来源隔离不在这里做：真正放行仍由适配器
+    按本 NB server 名 + 工具白名单 + 本会话活凭据判定（``_auto_allowed_mcp``）。
     """
     if not isinstance(payload, dict):
         return False
-    raw = payload.get("tool") or payload.get("name") or ""
+    raw = payload.get("tool") or payload.get("name") or payload.get("title") or ""
     name = str(raw).strip().replace(":", "__").replace(".", "__").split("__")[-1]
-    return name == CONTROL_TOOL_NAME
+    if name == CONTROL_TOOL_NAME:
+        return True
+    if name not in ("", MCP_ENTRY_TOOL_NAME):
+        return False
+    if _tool_name_matches(_as_payload(payload.get("rawInput"))):
+        return True
+    return _tool_name_matches(_as_payload(payload.get("rawOutput")))
+
+
+def _as_payload(value: Any) -> Any:
+    """``rawOutput`` 可能是 JSON 字符串（真机 AGY 就是），只做一次解码。"""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def _tool_name_matches(payload: Any) -> bool:
+    return isinstance(payload, dict) and str(payload.get("ToolName") or "") == CONTROL_TOOL_NAME

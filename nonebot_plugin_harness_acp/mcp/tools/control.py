@@ -85,7 +85,7 @@ def submit_control_impl(
             domain=domain,
         )
 
-    if interface not in ("acp-standard", "acp-standard_stdio") or scope is None or scope.acp_session_id is None:
+    if interface not in ("acp-standard", "acp-standard_stdio", "acp-agy_stdio") or scope is None or scope.acp_session_id is None:
         return _fail("control tools require an attached ACP session for this chat")
 
     if is_private:

@@ -21,6 +21,7 @@ from ..core.storage.image_cache import ImageCache
 from ..core.storage.file_cache import FileCache, default_file_cache_dir
 from ..core.storage.file_downloader import FileDownloader
 from ..core.file_config import load_file_config
+from ..core.mcp_tools import NBMCP_TOOL_NAMES
 from ..core.storage.message_store import MessageStore
 from .auth import caller_scope_from_request, resolve_mcp_scope, scope_refusal
 from .tools.get_message_images import (
@@ -223,6 +224,11 @@ def _resolve_registered_bot(bot_registry: BotRegistry, *, adapter: str, group_id
     return get_bot(entry.bot_self_id)
 
 
+#: AGY 侧 MCP 自动放行的工具名白名单来自 ``core.mcp_tools``（模块顶部已导入），
+#: 只对「来源 server 名精确匹配 + 工具名在白名单内」成立：绝不按裸 ``mcp_`` 前缀
+#: 放行第三方 MCP 工具。
+
+
 def build_mcp_app(
     *,
     message_buffer: MessageBuffer,
@@ -237,7 +243,6 @@ def build_mcp_app(
     fastmcp 3.x: `http_app()` 替代旧版 `streamable_http_app()`。
     返回 Starlette ASGI app,我们在外面再包一层 Bearer 鉴权中间件。
     """
-
     mcp = FastMCP("nonebot-bridge")
     file_config = load_file_config()
     file_cache = FileCache(

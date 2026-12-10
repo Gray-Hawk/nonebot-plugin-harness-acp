@@ -82,8 +82,23 @@ def _same_prefix(prefix, decisions):
 
 
 def _standard_control_result(event):
+    """工具终态里的回执：``rawOutput`` 优先，其次标准 ``content[0].content.text``。
+
+    AGY 1.5.27 真机（``EVIDENCE/agy-mcp-control-probe/frames.json``）把工具返回值放在
+    **JSON 字符串**形式的 ``rawOutput`` 里；标准 v2 也可能直接给 dict。两种都认，
+    解析不出来就返回 None（绝不猜）。
+    """
     if 'rawOutput' in event:
-        return event['rawOutput']
+        raw = event['rawOutput']
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+        return None
     content = event.get('content')
     if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
         return None
@@ -133,6 +148,15 @@ class ProductionHost:
                 config.agent_acp_argv, config.agent_acp_cwd,
                 {k: v.get_secret_value() for k, v in config.agent_acp_env.items()},
                 elicitation_form=config.agent_acp_elicitation_form, mcp_server=mcp_server,
+            )
+        elif self.backend == 'agy_stdio':
+            from .adapters.agy_stdio import connection_factory
+            from ..mcp_tools import NBMCP_TOOL_NAMES
+            options['connect'] = connection_factory(
+                config.agent_acp_argv, config.agent_acp_cwd,
+                {k: v.get_secret_value() for k, v in config.agent_acp_env.items()},
+                model=config.agent_acp_model, agent=config.agent_acp_agent,
+                mcp_server=mcp_server, mcp_tools=sorted(NBMCP_TOOL_NAMES),
             )
         elif self.backend == 'standard' and (config.agent_acp_elicitation_form or mcp_server is not None):
             options['standard_connect'] = partial(V2Client.connect, elicitation_form=config.agent_acp_elicitation_form,
@@ -229,8 +253,10 @@ class ProductionHost:
                 content = _text_only_content(content)
             explicit_content = bool(native_command) or getattr(wire, 'plain_content', False)
             basic_standard = explicit_content or not wire.supports_system_prompt
-            standard_control = (isinstance(wire, V2Client) and self.mcp_server is not None
-                                and scope['expect_structured'])
+            # 回执型控制要求传输真的能给出工具终态回执：标准 v2，或真机已证实
+            # tool_call_update 携带 rawOutput 的 AGY（supports_tool_receipts）。
+            receipts = isinstance(wire, V2Client) or bool(getattr(wire, 'supports_tool_receipts', False))
+            standard_control = receipts and self.mcp_server is not None and scope['expect_structured']
             if standard_control:
                 control_key = request.control_key = make_inflight_key(
                     scope['adapter'], scope['is_private'], scope['user_id'], scope['group_id'])
@@ -249,8 +275,9 @@ class ProductionHost:
             def on_standard_tool(sid, foreground, event):
                 tool_id = (sid, event['toolCallId'])
                 status = event.get('status')
-                if status == 'in_progress' and control_intent.is_control_tool_payload(
-                        {'tool': event.get('name', event.get('title'))}):
+                # 控制工具的识别同时认真机形态（call_mcp_tool + rawInput.ToolName）；
+                # 识别不出来就只是普通工作工具，不参与控制登记。
+                if status == 'in_progress' and control_intent.is_control_tool_payload(event):
                     try:
                         request.starts.setdefault(tool_id, (foreground, decisions_from_text(
                             '\n'.join(foreground.text_messages()))))
@@ -374,6 +401,16 @@ class ProductionHost:
                         result.acp_memory_sources = tuple(
                             compaction_rows(sid, cid, text) for cid, text in done
                         )
+                else:
+                    # AGY 不发 compaction_update：用户显式执行、对端当次广告的控制命令轮
+                    # 以 end_turn 收尾时，压缩由 NB 亲自触发并已确认，下界推进到压缩前
+                    # 水位；对端后台自动压缩仍然一个字都不猜。
+                    control_fn = getattr(current_wire, 'control_turn', None)
+                    if (native_command and callable(control_fn) and control_fn(sid)
+                            and session_manager.advance_context_floor_to_watermark(
+                                scope['adapter'], scope['is_private'], scope['user_id'],
+                                scope['group_id'], session_key=session_key)):
+                        logger.info('[ACP] 手动压缩已由对端确认，压缩下界推进到压缩前水位')
             return result
         except CandidateRefusal as exc:
             return refusal(str(exc), str(exc) if explicit_content else '')

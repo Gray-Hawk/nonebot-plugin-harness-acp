@@ -90,6 +90,9 @@ class _Turn:
     permissions_closed: bool = False
     retired: bool = False
     terminal_rpc: bool = False
+    # 终态 RPC 路径（v1 适配器）的“回执前正文”快照：同一轮内复用同一个对象，
+    # 宿主才能用 is 比较把工具起点与终点配成一对。
+    terminal_view: _Foreground | None = None
     on_tool: Callable[[str, _Foreground, dict], None] | None = None
 
     @property
@@ -349,7 +352,10 @@ class Candidate:
             if self._client is not None and not self._client.disconnected:
                 return self._client
             if self._client is not None:
+                # 旧连接已被替换：它名下的 NB MCP 凭据必须立即失效，不能等到下一次聊天。
+                self._revoke_all_attachments()
                 await self._client.close()
+                self._client = None
             client: HarnessClient
             if self._connect is None:
                 client = await (self._standard_connect or V2Client.connect)(
@@ -365,28 +371,109 @@ class Candidate:
                     self.url, timeout=self.timeout, bearer=self._bearer,
                     on_update=self._update, on_permission=self._permission,
                 )
+                # 适配器可选挂同一个吊销回调（只对声明了该属性的适配器生效）。
+                if hasattr(client, 'on_attachment_retired'):
+                    setattr(client, 'on_attachment_retired', self._attachment_retired)
             self._client = client
             return client
+
+    def _revoke_all_attachments(self) -> None:
+        """把一个已被替换／销毁的连接名下所有活动凭据一起吊销。"""
+        for sid in list(self._mcp_credentials):
+            self._attachment_retired(sid)
+
+    def _remember_acp_session(self, session_key: str, client) -> None:
+        """把 NB 会话 → 上游会话的绑定写回唯一的持久映射（只存 id 与提示词哈希）。"""
+        if not getattr(client, 'persists_acp_session', False):
+            return
+        sid = self._session_ids.get(session_key)
+        if not sid:
+            return
+        live = sid
+        reader = getattr(client, 'live_session_id', None)
+        if callable(reader):
+            live = str(reader(sid) or sid)
+        digest = ''
+        reader = getattr(client, 'system_prompt_digest', None)
+        if callable(reader):
+            digest = str(reader(sid) or '')
+        session_manager.bind_acp_session(session_key, str(live), digest)
+
+    def _live_session_for(self, sid: str):
+        """适配器此刻是否仍持有这个 sid 的活会话。
+
+        旧代关闭（``/clear``、断线、半建会话回收）之后，迟到的 ``tool_call``／
+        ``tool_call_update`` 不得再触达任何回调；返回 None 即表示该轮已不属于活代。
+        """
+        wire = self._client
+        sessions = getattr(wire, 'sessions', None) if wire is not None else None
+        return sessions.get(sid) if isinstance(sessions, dict) else None
+
+    @staticmethod
+    async def _discard_new_session(client, sid: str) -> bool:
+        """回收一次刚建出来、但已不属于活代的空白上游会话（同一 stdio 会话，不发新协议）。
+
+        返回 ``False`` 表示对端**没有确认关闭**（未广告 close／拒绝／超时）：调用方
+        必须把 ``lifetime.new_unconfirmed`` 置真，`/clear` 才能如实回答“分离未确认”。
+        本地表已在 ``close_session`` 的 ``finally`` 里清掉不等于对端已确认。
+        """
+        try:
+            closer = getattr(client, 'close_session', None)
+            if callable(closer):
+                await closer(sid)
+                return True
+            forget = getattr(client, 'forget_session', None)
+            if callable(forget):
+                forget(sid)
+            return True
+        except (ACPError, OSError, TimeoutError) as exc:
+            logger.warning(f'[ACP] 退役代新会话回收未确认 ({type(exc).__name__})')
+            return False
+
+    def _terminal_foreground(self, sid: str, turn: _Turn) -> _Foreground:
+        """终态 RPC 路径（v1 适配器）的“回执前正文”快照。
+
+        v1 没有 ``state_update``／foreground 概念；这里只是把适配器**真实已收到**的
+        正文交给宿主既有的前缀校验，不伪造 messageId、不构造执行结果。同一轮内复用
+        同一个对象：宿主用 ``is`` 把工具起点与终点配成一对；但每次调用都按当前已
+        收到的正文刷新内容——否则轮内第一个工具（真机几乎总是先读工具再分段回复）
+        会把前缀冻结成空串，之后所有控制都绑错消息段。
+        """
+        view = turn.terminal_view
+        if view is None:
+            view = turn.terminal_view = _Foreground()
+        wire = self._client
+        reader = getattr(wire, 'turn_text', None) if wire is not None else None
+        body = reader(sid) if callable(reader) else ''
+        if isinstance(body, str) and body:
+            view.messages['live'] = [{'type': 'text', 'text': body}]
+        else:
+            view.messages = {}
+        return view
 
     def _update(self, sid: str, event: dict) -> None:
         turn = self._turns.get(sid)
         if turn is not None and turn.retired:
             return
+        kind = event.get('sessionUpdate')
+        if (kind in ('tool_call', 'tool_call_update')
+                and isinstance(tool_id := event.get('toolCallId'), str)
+                and turn is not None and turn.on_tool is not None
+                # 终态 RPC 路径（v1 适配器）没有 state_update：本轮由活的 prompt RPC 拥有，
+                # 与 v2 的 foreground.active 等价；两条路径都要求仍未收尾、无冲突。
+                and (turn.terminal_rpc or turn.matched is turn.foreground and turn.foreground.active)
+                and not turn.foreground_conflicts and not turn.done.is_set()
+                and (credential := self._mcp_credentials.get(sid)) is not None
+                and session_manager.resolve_acp_mcp(credential.token) is credential
+                and (session := self._live_session_for(sid)) is not None
+                and ('toolCallId', tool_id) not in session.background_permission_ids):
+            foreground = turn.foreground if not turn.terminal_rpc else self._terminal_foreground(sid, turn)
+            turn.on_tool(sid, foreground, event)
         if turn is not None and turn.terminal_rpc:
             if not turn.done.is_set() and turn.activity is not None:
                 turn.activity()
             return
-        kind = event.get('sessionUpdate')
         first_agent_message = False
-        if (kind == 'tool_call_update' and isinstance(tool_id := event.get('toolCallId'), str)
-                and turn is not None and turn.on_tool is not None
-                and turn.matched is turn.foreground and turn.foreground.active
-                and not turn.foreground_conflicts and not turn.done.is_set()
-                and (credential := self._mcp_credentials.get(sid)) is not None
-                and session_manager.resolve_acp_mcp(credential.token) is credential
-                and ('toolCallId', tool_id) not in
-                self._client.sessions[sid].background_permission_ids):
-            turn.on_tool(sid, turn.foreground, event)
         if kind in ('agent_message', 'agent_message_chunk', 'user_message', 'user_message_chunk'):
             mid = event.get('messageId')
             if not isinstance(mid, str):
@@ -601,7 +688,8 @@ class Candidate:
     async def chat(self, *, session_key: str, content, system_prompt: str,
                    idempotency_key: str, approval_callback=None, activity_callback=None,
                    on_completed=None, recover_compactions=False, native_command=None,
-                   issue_mcp=None, on_tool=None, turn_context=None, parent_session=None) -> tuple[str, list[str]]:
+                   issue_mcp=None, on_tool=None, turn_context=None, parent_session=None,
+                   on_unit=None) -> tuple[str, list[str]]:
         if not session_key:
             raise CandidateRefusal('候选 ACP 需要现有 NB 会话标识')
         try:
@@ -622,7 +710,7 @@ class Candidate:
                 return await self._chat(session_key, blocks, system_prompt, idempotency_key,
                                         approval_callback, activity_callback,
                                         on_completed, lifetime, recover_compactions, native_command, issue_mcp, on_tool,
-                                        turn_context, parent_session)
+                                        turn_context, parent_session, on_unit)
             except PromptNotSubmitted as exc:
                 raise CandidateRefusal(str(exc)) from None
             finally:
@@ -630,7 +718,7 @@ class Candidate:
 
     async def _chat(self, session_key: str, blocks: list[dict], system_prompt: str, idempotency_key: str,
                     approval_callback, activity_callback, on_completed, lifetime: _ChatLifetime, recover_compactions,
-                    native_command, issue_mcp, on_tool, turn_context, parent_session) -> tuple[str, list[str]]:
+                    native_command, issue_mcp, on_tool, turn_context, parent_session, on_unit=None) -> tuple[str, list[str]]:
         # A slash request only addresses the live attachment. Never connect, resume,
         # or inject policies around the command text; an unadvertised prompt can chat.
         if parent_session is not None:
@@ -656,6 +744,16 @@ class Candidate:
         elif not native_command:
             if system_prompt and not client.supports_system_prompt:
                 raise CandidateRefusal('候选 ACP Agent 未声明 systemPrompt，未提交消息')
+            if sid is None and getattr(client, 'persists_acp_session', False):
+                # 真实持久化恢复：只信 session_keys.db 里的绑定，绝不手工造 _session_ids。
+                # 恢复出来的 sid 只是候选项——resume 成功后才提交到内存映射。
+                binding = session_manager.get_acp_binding(session_key)
+                if binding is not None:
+                    sid = binding[0]
+                    seed = getattr(client, 'remember_system_digest', None)
+                    if callable(seed):
+                        # 上次已经追加过整份系统提示：把哈希装回去，不再重复 append。
+                        seed(sid, binding[1])
             needs_setup = sid is None or (sid not in client.sessions or client.sessions[sid].state == 'unknown'
                                           or self._system_prompts.get(session_key) != system_prompt
                                           or issue_mcp is not None and sid not in self._mcp_credentials)
@@ -669,13 +767,41 @@ class Candidate:
                         # Do not claim detach if setup did not identify its remote session.
                         lifetime.new_unconfirmed = True
                         raise
+                    if lifetime.retired:
+                        # 建会话 RPC 在途时 /clear 换代：这个新会话属于已退役的代，
+                        # 立刻回收——不登记、不写持久绑定、不留凭据与回调。
+                        # 对端没有确认关闭时必须如实标记未确认，否则 /clear 会
+                        # 在本地表清空后误报“已分离”。
+                        if not await self._discard_new_session(client, sid):
+                            lifetime.new_unconfirmed = True
+                        raise CandidateInterrupted('ACP session retired by Clear')
                     self._session_ids[session_key] = sid
+                    self._remember_acp_session(session_key, client)
+                    # 空白新会话：旧水位／下界必须明确归零，下一轮才会重新补全上下文，
+                    # 不能一边新建空白会话一边沿用「已推过 N 条」的假设。
+                    # 只对本适配器声明了持久绑定的传输生效（标准 v1／v2 行为不变）。
+                    if (getattr(client, 'persists_acp_session', False)
+                            and session_manager.reset_context_bounds_for_key(session_key)):
+                        logger.info('[ACP] 空白新会话已重置推送水位与压缩下界')
                 elif needs_setup:
                     # No replacement session on an unknown ID: history cannot be assumed recoverable.
+                    previous_sid = sid
                     if recover_compactions and isinstance(client, V2Client) and sid not in client.sessions:
-                        await client.resume_session(sid, self.cwd, system_prompt=system_prompt, replay=True, **mcp)
+                        resumed = await client.resume_session(sid, self.cwd, system_prompt=system_prompt,
+                                                              replay=True, **mcp)
                     else:
-                        await client.resume_session(sid, self.cwd, system_prompt=system_prompt, **mcp)
+                        resumed = await client.resume_session(sid, self.cwd, system_prompt=system_prompt, **mcp)
+                    if isinstance(resumed, str) and resumed and resumed != sid:
+                        # -32602 重建后适配器换了 live id：Candidate 与持久映射一起跟上。
+                        # 旧 sid 的上游会话已被对端确认不存在：它的活凭据与旧水位／下界
+                        # 必须同时作废，否则旧 token 会比死会话活得更久、新空白会话还会
+                        # 沿用「已推过历史」的假设。
+                        self._attachment_retired(previous_sid)
+                        session_manager.reset_context_bounds_for_key(
+                            session_key, preserve_clear_cutoff=False)
+                        sid = resumed
+                    self._session_ids[session_key] = sid
+                    self._remember_acp_session(session_key, client)
                 if credential is not None and not lifetime.retired:
                     session_manager.revoke_acp_mcp(self._mcp_credentials.get(sid))
                     credential.session_id = sid
@@ -693,8 +819,16 @@ class Candidate:
         self._turns[sid] = turn
         if complete := getattr(client, 'prompt_to_completion', None):
             turn.terminal_rpc = True
+            # 适配器扩展按能力调用：只有声明了 stream_units 的传输才接收流式单位；
+            # 缺席时（标准 V1Client）基础用例照常，一行业务状态都不多。
+            extension = getattr(client, 'extension', None)
+            capabilities = getattr(extension, 'capabilities', frozenset())
+            stream = on_unit is not None and 'stream_units' in capabilities and extension is not None
+            if stream:
+                extension.subscribe_units(sid, on_unit)
             try:
-                stop, output = await complete(sid, blocks)
+                stop, output = (await complete(sid, blocks, on_unit=on_unit) if stream
+                                else await complete(sid, blocks))
                 if turn.retired or stop == 'cancelled':
                     raise CandidateInterrupted('ACP request cancelled')
                 if stop != 'end_turn':
@@ -707,6 +841,8 @@ class Candidate:
                     raise CandidateInterrupted('ACP request cancelled') from None
                 raise
             finally:
+                if stream:
+                    extension.unsubscribe_units(sid)
                 turn.done.set()
                 self._retire_turn_permissions(turn, close=True)
                 self._turns.pop(sid, None)
@@ -822,6 +958,35 @@ class Candidate:
             return False
         return sent is not False
 
+    async def steer(self, session_key: str, content) -> bool:
+        """Live adapter steer, capability-gated; never replays or fabricates a turn.
+
+        Only a transport whose extension explicitly declares ``steer`` is used.
+        The adapter must already own a running foreground RPC; otherwise False,
+        and the caller falls back to the existing queue path.
+        """
+        wire = self._client
+        sid = self._session_ids.get(session_key)
+        if sid is None or wire is None or wire.disconnected:
+            return False
+        turn = self._turns.get(sid)
+        if turn is None or not turn.terminal_rpc or turn.done.is_set() or turn.retired:
+            return False
+        extension = getattr(wire, 'extension', None)
+        if extension is None or 'steer' not in getattr(extension, 'capabilities', frozenset()):
+            return False
+        try:
+            # 与 chat 完全相同的正文块转换：多模态在这里就变成 ACP image 块，
+            # 非法结构直接拒绝（零写帧），不把不合规 payload 送上 stdin。
+            blocks = prompt_blocks(_content_blocks(content),
+                                   {'text', 'image', 'resource_link', 'resource'})
+        except ACPError:
+            return False
+        try:
+            return await extension.steer(sid, blocks)
+        except (ACPError, OSError, TimeoutError):
+            return False
+
     @staticmethod
     def _can_cancel(turn):
         if turn is not None and turn.terminal_rpc:
@@ -874,6 +1039,8 @@ class Candidate:
             return False
         finally:
             session_manager.revoke_acp_mcp(self._mcp_credentials.pop(sid, None))
+            # /clear 换代：持久映射里的上游绑定一起作废，旧 sid 不允许被下一代复用。
+            session_manager.forget_acp_session(session_key)
             if wire is not None:
                 if forget := getattr(wire, 'forget_session', None):
                     forget(sid)
