@@ -1,12 +1,10 @@
 """AGY 终端沙箱：旧候选 `backends/antigravity/client.py` 的同名实现。
 
-agy 1.5.9／1.5.27 实测：ACP 侧沙箱统一常开，区别只在生效来源——
+agy 1.5.9／1.5.27 实测：ACP 侧沙箱按下列优先级确定——
 
-- argv 里已有精确 ``--sandbox``（用户经 ``AGENT_ACP_ARGV`` 显式给的通用参数）原样保留；
-- 持久设置 ``enableTerminalSandbox: true`` 直接复用；
-- 其余（false／缺省／读不到）由适配器追加一项 ``--sandbox``。
+- argv 里已有精确 ``--sandbox`` 或 ``--sandbox=false``／``0``／``f`` 时，显式参数优先；
+- 无显式参数时不追加任何开关，直接交给持久设置 ``enableTerminalSandbox`` 与 AGY 官方缺省值。
 
-``--sandbox=false`` 这类显式关闭不属于「通用参数」：沙箱没有关闭分支，照样补一项。
 本模块只读 agy settings，绝不改写。
 
 子进程环境**不再继承整个 NB 进程环境**：只放行运行 ``agy acp`` 必需的基础变量
@@ -114,11 +112,11 @@ def effective_sandbox_args(
     """实际 argv，以及沙箱是否靠 agy 持久设置生效。"""
     args = tuple(cli_args)
     explicit_off = _sandbox_explicitly_off(args)
-    if SANDBOX_FLAG in args and not explicit_off:
+    if explicit_off:
         return args, False
-    if persisted_sandbox and SANDBOX_FLAG not in args and not explicit_off:
-        return args, True
-    return (*args, SANDBOX_FLAG), False
+    if SANDBOX_FLAG in args:
+        return args, False
+    return args, persisted_sandbox
 
 
 def sandbox_shell_workspace(env: Mapping[str, str] | None = None) -> Path:

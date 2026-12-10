@@ -202,7 +202,7 @@ ENV_SPEC: list[tuple[str, Any, str, list[str]]] = [
         "AGENT_ACP_ARGV", [], "list",
         [
             "ACP 子进程启动命令（standard_stdio／agy_stdio 使用）：JSON 字符串数组，首项为可执行文件绝对路径，直接执行不经 shell。",
-            "agy_stdio 形如 [\"/path/to/agy\", \"acp\", \"--process-per-session\"]。重启生效。",
+            "agy_stdio 形如 [\"/path/to/agy\", \"acp\", \"--process-per-session\"]。未显式传沙箱参数时跟随 AGY settings；可用 \"--sandbox\" 或 \"--sandbox=false\" 覆盖。\"--dangerously-skip-permissions\" 免审批（高风险）。重启生效。",
         ],
     ),
     (

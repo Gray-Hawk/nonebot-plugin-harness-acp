@@ -1191,13 +1191,14 @@ class SandboxTests(AgyAdapterCase):
         self.assertEqual(sandbox.sandbox_shell_workspace(env),
                          iso / '.cache' / 'agent-adapter' / 'acp-workspace')
 
-    def test_sandbox_args_never_disable(self):
-        self.assertEqual(sandbox.effective_sandbox_args((), False), (('--sandbox',), False))
+    def test_sandbox_args_follow_settings_unless_flag_overrides(self):
+        self.assertEqual(sandbox.effective_sandbox_args((), False), ((), False))
         self.assertEqual(sandbox.effective_sandbox_args(('--sandbox',), False),
                          (('--sandbox',), False))
         self.assertEqual(sandbox.effective_sandbox_args((), True), ((), True))
-        self.assertEqual(sandbox.effective_sandbox_args(('--sandbox=false',), False),
-                         (('--sandbox=false', '--sandbox'), False))
+        expected = ('--sandbox=false', '--dangerously-skip-permissions')
+        self.assertEqual(sandbox.effective_sandbox_args(expected, False), (expected, False))
+        self.assertEqual(sandbox.effective_sandbox_args(expected, True), (expected, False))
 
     def test_persisted_sandbox_setting_is_read_only(self):
         settings = Path(self.workspace) / 'settings.json'
