@@ -139,6 +139,36 @@ class DeliveryLedger:
                  transport, now, now, seq),
             )
 
+    def append_stream_unit(self, *, delivery_id: str, unit_builder, session_id: str | None = None) -> int:
+        """Append one streamed batch unit before turn completion and return its unit index."""
+        now = time.time()
+        with self._transaction():
+            row = self.get_delivery(delivery_id)
+            if row is None:
+                raise ValueError('no local delivery intent')
+            if row['delivery_generation'] < self._fence(row['scope_key']):
+                raise StaleGenerationError('delivery fenced while streaming')
+            if row['expected_state'] not in ('observing', 'ready'):
+                raise ValueError('delivery intent already settled')
+            plan = json.loads(row['plan_json']) if row['plan_json'] else {'batch': True, 'units': []}
+            if not isinstance(plan, dict) or plan.get('batch') is not True or not isinstance(plan.get('units'), list):
+                raise ValueError('existing delivery plan is not a batch plan')
+            index = len(plan['units'])
+            entry, components = unit_builder(index)
+            plan['units'].append(entry)
+            self._conn.execute(
+                'UPDATE delivery_ledger SET session_id=COALESCE(session_id,?),plan_json=?,'
+                'expected_state=\'ready\',updated_at=? WHERE delivery_id=?',
+                (session_id, json.dumps(plan, ensure_ascii=False, sort_keys=True), now, delivery_id),
+            )
+            self._conn.executemany(
+                'INSERT INTO outbound_components (delivery_id,component_id,kind,payload_sha256,created_at,updated_at)'
+                ' VALUES (?,?,?,?,?,?)',
+                ((delivery_id, comp['component_id'], comp['kind'], comp.get('payload_sha256'), now, now)
+                 for comp in components),
+            )
+            return index
+
     def publish_delivery(self, *, delivery_id: str, session_id: str, admission_id: str | None,
                          prompt_id: str | None, plan: dict | None, components,
                          execution_generation: int | None = None) -> None:
@@ -151,6 +181,38 @@ class DeliveryLedger:
                 raise ValueError('no local delivery intent')
             if row['delivery_generation'] < self._fence(row['scope_key']):
                 raise StaleGenerationError('delivery fenced while observing')
+            if row['expected_state'] == 'ready' and row['plan_json']:
+                existing = json.loads(row['plan_json'])
+                if (not isinstance(existing, dict) or existing.get('batch') is not True
+                        or not isinstance(existing.get('units'), list)):
+                    raise ValueError('delivery intent already settled')
+                existing_units = existing['units']
+                if (plan is None or not isinstance(plan, dict) or plan.get('batch') is not True
+                        or not isinstance(plan.get('units'), list)
+                        or plan['units'][:len(existing_units)] != existing_units):
+                    raise ValueError('terminal plan does not extend streamed delivery plan')
+                existing_ids = {
+                    item['component_id']
+                    for item in self._conn.execute(
+                        'SELECT component_id FROM outbound_components WHERE delivery_id=?',
+                        (delivery_id,),
+                    ).fetchall()
+                }
+                self._conn.execute(
+                    'UPDATE delivery_ledger SET session_id=?,admission_id=?,prompt_id=?,execution_generation=?,'
+                    'plan_json=?,updated_at=? WHERE delivery_id=?',
+                    (session_id, admission_id, prompt_id, execution_generation,
+                     json.dumps(plan, ensure_ascii=False, sort_keys=True), now, delivery_id),
+                )
+                new_components = [comp for comp in components if comp['component_id'] not in existing_ids]
+                if new_components:
+                    self._conn.executemany(
+                        'INSERT INTO outbound_components (delivery_id,component_id,kind,payload_sha256,created_at,updated_at)'
+                        ' VALUES (?,?,?,?,?,?)',
+                        ((delivery_id, comp['component_id'], comp['kind'], comp.get('payload_sha256'), now, now)
+                         for comp in new_components),
+                    )
+                return
             if row['expected_state'] != 'observing':
                 raise ValueError('delivery intent already settled')
             self._conn.execute(

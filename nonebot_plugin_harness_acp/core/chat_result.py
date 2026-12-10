@@ -29,6 +29,9 @@ class ChatResult:
     terminal_decisions: list[dict[str, Any]] | None = None
     """Ordered reply sections decoded from a completed turn."""
 
+    streamed_decisions: list[dict[str, Any]] | None = None
+    """Ordered reply sections already delivered incrementally during the turn."""
+
     # Process-local ACP execution identity; never a human message ID or persisted outbox field.
     acp_memory_sources: tuple = field(default=(), repr=False, compare=False)
 

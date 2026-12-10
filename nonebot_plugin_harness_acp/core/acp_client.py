@@ -139,6 +139,7 @@ class ACPClient:
 
         acp_native_command: str | None = None,
         acp_relay_parent: str | None = None,
+        stream_callback=None,
     ) -> ChatResult:
         """Submit one serialized ACP turn; configuration errors never open a transport."""
         try:
@@ -178,6 +179,7 @@ class ACPClient:
                                    and getattr(plugin_config, 'agent_memory_enabled', False)),
                 **({'native_command': acp_native_command} if acp_native_command else {}),
                 **({'relay_parent': acp_relay_parent} if acp_relay_parent else {}),
+                **({'stream_callback': stream_callback} if stream_callback is not None else {}),
             )
             if lifetime.retired:
                 # Includes RPC failures before the Candidate took ownership.

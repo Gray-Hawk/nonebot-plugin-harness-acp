@@ -1,0 +1,528 @@
+"""流式 § 正文即时投递回归测试（含 tool_call 边界刷尾、增量台账与终态去重）。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests import _bootstrap  # noqa: E402,F401
+
+from nonebot_plugin_harness_acp import mcp as _mcp  # noqa: E402
+from nonebot_plugin_harness_acp.config import Config  # noqa: E402
+from nonebot_plugin_harness_acp.core import control_intent, delivery_plan  # noqa: E402
+from nonebot_plugin_harness_acp.core.acp import candidate as candidate_module  # noqa: E402
+from nonebot_plugin_harness_acp.core.acp import host as host_module  # noqa: E402
+from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio import client as client_module  # noqa: E402
+from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio.text_units import take_closed_units  # noqa: E402
+from nonebot_plugin_harness_acp.core.acp.host import ProductionHost  # noqa: E402
+from nonebot_plugin_harness_acp.core.active_session import ActiveSessionManager  # noqa: E402
+from nonebot_plugin_harness_acp.core.chat_result import ChatResult  # noqa: E402
+from nonebot_plugin_harness_acp.core.delivery_ledger import DeliveryLedger  # noqa: E402
+from nonebot_plugin_harness_acp.core.message_buffer import BufferedMessage, MessageBuffer, MessageOrigin  # noqa: E402
+from nonebot_plugin_harness_acp.core.outbound import SendResult  # noqa: E402
+from nonebot_plugin_harness_acp.core.session import SessionManager  # noqa: E402
+from nonebot_plugin_harness_acp.core.storage.message_store import MessageStore  # noqa: E402
+from nonebot_plugin_harness_acp.core.storage.session_key_store import SessionKeyStore  # noqa: E402
+from nonebot_plugin_harness_acp.handlers import message_turns  # noqa: E402
+
+
+# 独立合成 AGY ACP stdio peer：按 scenario 控制推帧与门闩文件同步。
+_FAKE_PEER_CODE = r"""
+import json, sys, time
+from pathlib import Path
+
+scenario = sys.argv[1]
+gate = Path(sys.argv[2])
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def update(sid, body):
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": body}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "synthetic-agy", "version": "1.5.28"},
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": False},
+                    "mcpCapabilities": {"http": True},
+                    "sessionCapabilities": {"resume": {}, "close": {}},
+                    "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
+                },
+            },
+        })
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "live-1", "models": {}, "modes": {}}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        if scenario == "tool_flush":
+            # 精确复刻 AGY 1.5.28 真机：闭合 § 后没有尾换行，紧接着发 tool_call。
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "§\n第一段受理消息\n§"}})
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "run_command", "status": "in_progress"})
+            deadline = time.monotonic() + 10.0
+            while not gate.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed"})
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n\n§\n第二段完成消息\n§"}})
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif scenario == "tool_control":
+            # 第 0 段无控制流式发出 -> 调 submit_control(reply_to=m:123) -> 第 1 段带控制流式发出。
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "§\n先回第一句\n§"}})
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "tc-work", "title": "run_command", "status": "in_progress"})
+            deadline = time.monotonic() + 10.0
+            while not gate.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "tc-work", "status": "completed"})
+            receipt = json.dumps({
+                "ok": True,
+                "registered": True,
+                "scope": "private",
+                "target_id": "1",
+                "domain": "qqtpc",
+                "error": None,
+                "pending": 1,
+                "fields": ["reply_to"],
+                "control": {"reply_to": "m:123"},
+            })
+            update(sid, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-ctl",
+                "title": "call_mcp_tool",
+                "status": "in_progress",
+                "rawInput": {"ServerName": "nonebot", "ToolName": "submit_control", "Arguments": {"reply_to": "m:123"}},
+            })
+            update(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-ctl",
+                "status": "completed",
+                "rawOutput": receipt,
+            })
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n\n§\n引用回复第二句\n§"}})
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif scenario == "partial_then_error":
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "§\n已经开始执行啦\n§"}})
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "run_command", "status": "in_progress"})
+            deadline = time.monotonic() + 10.0
+            while not gate.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "429 quota exhausted"}})
+"""
+
+
+class FlushTailUnitTests(unittest.TestCase):
+    def test_flush_tail_closes_even_separator_without_newline_and_ignores_incomplete(self) -> None:
+        # 普通流式：无尾换行时不提前消费
+        self.assertEqual(take_closed_units("§\n第一段受理消息\n§"), ([], "§\n第一段受理消息\n§"))
+        # 工具边界安全刷尾：偶数闭合 § 立刻吐出
+        self.assertEqual(
+            take_closed_units("§\n第一段受理消息\n§", flush_tail=True),
+            (["第一段受理消息"], ""),
+        )
+        # 负向边界：未闭合开口、粘连半截标记绝不误刷
+        self.assertEqual(
+            take_closed_units("§\n半截没写完", flush_tail=True),
+            ([], "§\n半截没写完"),
+        )
+        self.assertEqual(
+            take_closed_units("§\n正文\n§B", flush_tail=True),
+            ([], "§\n正文\n§B"),
+        )
+
+
+class ProductionHostStreamTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.peer_script = self.root / "fake_agy_peer.py"
+        self.peer_script.write_text(_FAKE_PEER_CODE, encoding="utf-8")
+        self.gate = self.root / "gate.ok"
+        self.ledger = DeliveryLedger(self.root / "delivery_ledger.db")
+        self.addCleanup(self.ledger.close)
+        self.store = SessionKeyStore(self.root / "session_keys.db")
+        self.addCleanup(self.store.close)
+        self.manager = SessionManager()
+        self.manager.bind_store(self.store)
+        for mod in (candidate_module, host_module, client_module):
+            self.enterContext(patch.object(mod, "session_manager", self.manager))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_host(self, scenario: str, *, mcp_enabled: bool = False) -> ProductionHost:
+        cfg = Config(
+            agent_acp_backend="agy_stdio",
+            agent_acp_argv=[sys.executable, "-B", str(self.peer_script), scenario, str(self.gate)],
+            agent_acp_cwd=str(self.root),
+            agent_api_timeout=15,
+            agent_mcp_enabled=mcp_enabled,
+        )
+        host = ProductionHost(cfg)
+        self.addAsyncCleanup(host.close)
+        return host
+
+    def _scope(self) -> dict:
+        return {
+            "adapter": "milky",
+            "is_private": True,
+            "user_id": "1",
+            "group_id": None,
+            "bot_self_id": "9",
+            "expect_structured": True,
+            "delivery_generation": 0,
+            "source_event_id": None,
+        }
+
+    async def test_production_host_streams_unit_before_tool_finishes_and_reconciles_ledger(self) -> None:
+        host = self._make_host("tool_flush")
+        delivered: list[tuple[str, str, int]] = []
+        prepared: dict[int, tuple[int, object]] = {}
+
+        def prepare(decision: dict, run_id: str) -> None:
+            pairs = delivery_plan.units_from_decisions([decision])
+            if pairs:
+                prepared[id(decision)] = delivery_plan.append_stream_unit(
+                    tracker=self.ledger, run_id=run_id, unit=pairs[0][1],
+                )
+
+        async def stream_cb(decision: dict, run_id: str) -> None:
+            idx, ctx = prepared.pop(id(decision))
+            claim = self.ledger.claim_component_attempt(run_id=run_id, component_id=ctx.component_id, owner="test")
+            self.assertEqual(claim.outcome, "send")
+            self.ledger.mark_component_sent(run_id=run_id, component_id=ctx.component_id, msg_ids=["m-stream-0"], token=claim.token)
+            self.ledger.mark_component_sent(run_id=run_id, component_id=f"history:{idx}", msg_ids=["m-stream-0"])
+            delivered.append((run_id, decision["body"], idx))
+            # 只有第一段在工具未完成前真实流式送达，才放行门闩让 peer 结束工具调用！
+            if idx == 0:
+                self.gate.write_text("go", encoding="utf-8")
+
+        setattr(stream_cb, "prepare", prepare)
+        setattr(stream_cb, "interval_sec", 0.0)
+
+        result = await host.chat(
+            tracker=self.ledger,
+            session_key="qqtpc+private+1-g1",
+            content="请干活",
+            prompt_blocks=[{"type": "text", "text": "sys"}],
+            scope=self._scope(),
+            approval_callback=None,
+            activity_callback=None,
+            stream_callback=stream_cb,
+        )
+        self.assertFalse(result.parse_failed)
+        self.assertTrue(self.gate.exists(), "第一段必须在工具完成前就实时触发流式投递")
+        self.assertEqual([item[1] for item in delivered], ["第一段受理消息", "第二段完成消息"])
+        self.assertEqual([d["body"] for d in (result.streamed_decisions or [])], ["第一段受理消息", "第二段完成消息"])
+        self.assertEqual([d["body"] for d in (result.terminal_decisions or [])], ["第一段受理消息", "第二段完成消息"])
+        # 终态台账校验必须与完整两段完全一致，且第 0 段保持 sent 状态。
+        pairs = delivery_plan.units_from_decisions(result.terminal_decisions)
+        ctxs = delivery_plan.observed_batch_contexts(
+            tracker=self.ledger, run_id=result.run_id, units=[u for _, u in pairs],
+        )
+        self.assertEqual(len(ctxs), 2)
+        comp0 = self.ledger.get_component(run_id=result.run_id, component_id="primary:0")
+        self.assertEqual(comp0["state"], "sent")
+
+    async def test_streamed_control_binding_order_with_submit_control(self) -> None:
+        host = self._make_host("tool_control", mcp_enabled=True)
+        delivered: list[tuple[str, str]] = []
+        prepared: dict[int, tuple[int, object]] = {}
+
+        def prepare(decision: dict, run_id: str) -> None:
+            pairs = delivery_plan.units_from_decisions([decision])
+            if pairs:
+                prepared[id(decision)] = delivery_plan.append_stream_unit(
+                    tracker=self.ledger, run_id=run_id, unit=pairs[0][1],
+                )
+
+        async def stream_cb(decision: dict, run_id: str) -> None:
+            prepared.pop(id(decision))
+            delivered.append((decision["body"], str(decision.get("reply_to") or "")))
+            if len(delivered) == 1:
+                self.gate.write_text("go", encoding="utf-8")
+
+        setattr(stream_cb, "prepare", prepare)
+        setattr(stream_cb, "interval_sec", 0.0)
+
+        session_key = self.manager.get_session_key("milky", True, "1", None)
+        result = await host.chat(
+            tracker=self.ledger,
+            session_key=session_key,
+            content="请引用回复",
+            prompt_blocks=[{"type": "text", "text": "sys"}],
+            scope=self._scope(),
+            approval_callback=None,
+            activity_callback=None,
+            stream_callback=stream_cb,
+        )
+        self.assertFalse(result.parse_failed, result.parse_failed_reason)
+        self.assertEqual(delivered, [("先回第一句", ""), ("引用回复第二句", "m:123")])
+        self.assertFalse(result.terminal_decisions[0]["reply_to"])
+        self.assertEqual(result.terminal_decisions[1]["reply_to"], "m:123")
+
+    async def test_streamed_partial_survives_trailing_error(self) -> None:
+        host = self._make_host("partial_then_error")
+        delivered: list[str] = []
+        prepared: dict[int, tuple[int, object]] = {}
+
+        def prepare(decision: dict, run_id: str) -> None:
+            pairs = delivery_plan.units_from_decisions([decision])
+            if pairs:
+                prepared[id(decision)] = delivery_plan.append_stream_unit(
+                    tracker=self.ledger, run_id=run_id, unit=pairs[0][1],
+                )
+
+        async def stream_cb(decision: dict, run_id: str) -> None:
+            idx, ctx = prepared.pop(id(decision))
+            claim = self.ledger.claim_component_attempt(run_id=run_id, component_id=ctx.component_id, owner="test")
+            self.ledger.mark_component_sent(run_id=run_id, component_id=ctx.component_id, msg_ids=["m-ok"], token=claim.token)
+            delivered.append(decision["body"])
+            self.gate.write_text("go", encoding="utf-8")
+
+        setattr(stream_cb, "prepare", prepare)
+        setattr(stream_cb, "interval_sec", 0.0)
+
+        result = await host.chat(
+            tracker=self.ledger,
+            session_key="qqtpc+private+1-g1",
+            content="测试中途429",
+            prompt_blocks=[{"type": "text", "text": "sys"}],
+            scope=self._scope(),
+            approval_callback=None,
+            activity_callback=None,
+            stream_callback=stream_cb,
+        )
+        self.assertTrue(result.is_transport_error)
+        self.assertEqual(delivered, ["已经开始执行啦"])
+        self.assertEqual([d["body"] for d in (result.streamed_decisions or [])], ["已经开始执行啦"])
+        self.assertIsNotNone(result.run_id)
+        row = self.ledger.get_delivery(result.run_id)
+        self.assertEqual(row["expected_state"], "ready")
+        self.assertEqual(self.ledger.get_component(run_id=result.run_id, component_id="primary:0")["state"], "sent")
+
+
+class MessageTurnsStreamDedupeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ledger = DeliveryLedger(self.root / "delivery_ledger.db")
+        self.addCleanup(self.ledger.close)
+        self.msg_store = MessageStore(self.root / "messages.db")
+        self.addCleanup(self.msg_store.close)
+        self.buffer = MessageBuffer(store=self.msg_store, fetcher=None)
+        self.active = ActiveSessionManager()
+        self.enterContext(patch.object(_mcp, "delivery_ledger", self.ledger))
+        self.enterContext(patch.object(_mcp, "message_buffer", self.buffer))
+        self.enterContext(patch.object(_mcp, "active_sessions", self.active))
+        self.enterContext(patch.object(message_turns, "get_bot_nickname", AsyncMock(return_value="Normi")))
+        self.enterContext(patch.object(message_turns, "send_local_files", AsyncMock(return_value=[])))
+        self.enterContext(patch.object(message_turns, "_recall_memory", AsyncMock(return_value="")))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    async def test_passive_skips_streamed_unit_and_delivers_tail_once(self) -> None:
+        sent_texts: list[str] = []
+
+        async def fake_send(*, text, delivery=None, **kwargs):
+            if delivery is not None:
+                claim = self.ledger.claim_component_attempt(
+                    run_id=delivery.run_id, component_id=delivery.component_id, owner="test",
+                )
+                self.assertEqual(claim.outcome, "send")
+                self.ledger.mark_component_sent(
+                    run_id=delivery.run_id, component_id=delivery.component_id,
+                    msg_ids=[f"msg-{len(sent_texts)}"], token=claim.token,
+                )
+            sent_texts.append(text)
+            return SendResult(ok=True, msg_ids=[f"msg-{len(sent_texts) - 1}"])
+
+        async def fake_chat(**kwargs):
+            cb = kwargs["stream_callback"]
+            run_id = "acp-delivery-stream-passive"
+            self.ledger.register_intent(
+                delivery_id=run_id, idempotency_key="idem-1",
+                scope_key="qqtpc:private:1000000111", session_key=kwargs["session_key"],
+                delivery_generation=kwargs["delivery_generation"], source_event_id=None,
+                transport="standard",
+            )
+            d0 = {"body": "第一段即时消息", "should_reply": True, "reply_to": ""}
+            d1 = {"body": "第二段终态补发", "should_reply": True, "reply_to": ""}
+            cb.prepare(d0, run_id)
+            await cb(d0, run_id)
+            pairs = delivery_plan.units_from_decisions([d0, d1])
+            plan, comps = delivery_plan.build_batch_plan([u for _, u in pairs])
+            self.ledger.publish_delivery(
+                delivery_id=run_id, session_id="sid-1", admission_id=None,
+                prompt_id=None, plan=plan, components=comps,
+            )
+            return ChatResult(
+                raw_text="§\n第一段即时消息\n§\n§\n第二段终态补发\n§",
+                structured=d0,
+                terminal_decisions=[d0, d1],
+                streamed_decisions=[d0],
+                run_id=run_id,
+            )
+
+        bot = SimpleNamespace(self_id="1000000101")
+        row = BufferedMessage(
+            ts=1_796_900_000_000, adapter="milky", group_id=None,
+            user_id="1000000111", nickname="FixtureUser", content="干活吧",
+            origin=MessageOrigin.human(), image_urls=[], is_bot=False, id=101,
+        )
+        with patch.object(message_turns, "send_text_with_media", side_effect=fake_send), \
+             patch.object(message_turns.acp_client, "chat", side_effect=fake_chat):
+            await message_turns._run_passive_turn(
+                bot=bot, target=object(), adapter_name="milky",
+                user_id="1000000111", group_id=None, text="干活吧",
+                image_urls=[], is_private=True, now_ms=1_796_900_000_000,
+                current_buffered=row, current_rows=[row],
+            )
+        # 每段严格只发一次、绝不重发
+        self.assertEqual(sent_texts, ["第一段即时消息", "第二段终态补发"])
+        self.assertEqual(self.ledger.get_delivery("acp-delivery-stream-passive")["expected_state"], "terminal")
+
+    async def test_passive_skips_transport_fallback_after_partial_stream(self) -> None:
+        sent_texts: list[str] = []
+
+        async def fake_send(*, text, delivery=None, **kwargs):
+            if delivery is not None:
+                claim = self.ledger.claim_component_attempt(
+                    run_id=delivery.run_id, component_id=delivery.component_id, owner="test",
+                )
+                self.ledger.mark_component_sent(
+                    run_id=delivery.run_id, component_id=delivery.component_id,
+                    msg_ids=["msg-0"], token=claim.token,
+                )
+            sent_texts.append(text)
+            return SendResult(ok=True, msg_ids=["msg-0"])
+
+        async def fake_chat(**kwargs):
+            cb = kwargs["stream_callback"]
+            run_id = "acp-delivery-stream-partial"
+            self.ledger.register_intent(
+                delivery_id=run_id, idempotency_key="idem-2",
+                scope_key="qqtpc:private:1000000111", session_key=kwargs["session_key"],
+                delivery_generation=kwargs["delivery_generation"], source_event_id=None,
+                transport="standard",
+            )
+            d0 = {"body": "已受理开始干活", "should_reply": True, "reply_to": ""}
+            cb.prepare(d0, run_id)
+            await cb(d0, run_id)
+            return ChatResult(
+                raw_text="",
+                is_transport_error=True,
+                parse_failed=True,
+                streamed_decisions=[d0],
+                run_id=run_id,
+            )
+
+        bot = SimpleNamespace(self_id="1000000101")
+        row = BufferedMessage(
+            ts=1_796_900_000_000, adapter="milky", group_id=None,
+            user_id="1000000111", nickname="FixtureUser", content="干活吧",
+            origin=MessageOrigin.human(), image_urls=[], is_bot=False, id=102,
+        )
+        fake_misc = SimpleNamespace(
+            group_profile_enabled=False,
+            transport_error_fallback_text="服务出错啦兜底文本",
+        )
+        with patch.object(message_turns, "load_misc_config", return_value=fake_misc), \
+             patch.object(message_turns, "send_text_with_media", side_effect=fake_send), \
+             patch.object(message_turns.acp_client, "chat", side_effect=fake_chat):
+            await message_turns._run_passive_turn(
+                bot=bot, target=object(), adapter_name="milky",
+                user_id="1000000111", group_id=None, text="干活吧",
+                image_urls=[], is_private=True, now_ms=1_796_900_000_000,
+                current_buffered=row, current_rows=[row],
+            )
+        # 流式段已发出，绝不再发兜底报错文本
+        self.assertEqual(sent_texts, ["已受理开始干活"])
+
+    async def test_reactive_skips_streamed_resend_and_closes_window_at_turn_end(self) -> None:
+        sent_texts: list[str] = []
+        self.active.trigger("milky", "1000000121", "1000000111", now_ms=1_796_900_000_000)
+
+        async def fake_send(*, text, delivery=None, **kwargs):
+            if delivery is not None:
+                claim = self.ledger.claim_component_attempt(
+                    run_id=delivery.run_id, component_id=delivery.component_id, owner="test",
+                )
+                self.ledger.mark_component_sent(
+                    run_id=delivery.run_id, component_id=delivery.component_id,
+                    msg_ids=[f"g-{len(sent_texts)}"], token=claim.token,
+                )
+            sent_texts.append(text)
+            return SendResult(ok=True, msg_ids=[f"g-{len(sent_texts) - 1}"])
+
+        async def fake_chat(**kwargs):
+            cb = kwargs["stream_callback"]
+            run_id = "acp-delivery-stream-reactive"
+            self.ledger.register_intent(
+                delivery_id=run_id, idempotency_key="idem-3",
+                scope_key="qqtpc:group:1000000121", session_key=kwargs["session_key"],
+                delivery_generation=kwargs["delivery_generation"], source_event_id=None,
+                transport="standard",
+            )
+            d0 = {"body": "好的这就退场", "should_reply": True, "reply_to": "", "_control": {"should_exit_active": True}, "_control_bound": True}
+            cb.prepare(d0, run_id)
+            await cb(d0, run_id)
+            pairs = delivery_plan.units_from_decisions([d0])
+            plan, comps = delivery_plan.build_batch_plan([u for _, u in pairs])
+            self.ledger.publish_delivery(
+                delivery_id=run_id, session_id="sid-g1", admission_id=None,
+                prompt_id=None, plan=plan, components=comps,
+            )
+            return ChatResult(
+                raw_text="§\n好的这就退场\n§",
+                structured=d0,
+                terminal_decisions=[d0],
+                streamed_decisions=[d0],
+                run_id=run_id,
+            )
+
+        bot = SimpleNamespace(self_id="1000000101")
+        row = BufferedMessage(
+            ts=1_796_900_000_000, adapter="milky", group_id="1000000121",
+            user_id="1000000111", nickname="FixtureUser", content="没事了拜拜",
+            origin=MessageOrigin.human(), image_urls=[], is_bot=False, id=103,
+        )
+        with patch.object(message_turns, "send_text_with_media", side_effect=fake_send), \
+             patch.object(message_turns.acp_client, "chat", side_effect=fake_chat):
+            await message_turns._run_reactive_turn(
+                bot=bot, target=object(), adapter_name="milky",
+                user_id="1000000111", group_id="1000000121", text="没事了拜拜",
+                image_urls=[], is_direct=True, addressed_to_bot=True,
+                now_ms=1_796_900_000_000, nickname="FixtureUser",
+                current_buffered=row, current_rows=[row],
+            )
+        self.assertEqual(sent_texts, ["好的这就退场"])
+        self.assertIsNone(self.active.get_if_trigger_alive("milky", "1000000121", now_ms=1_796_900_001_000))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -629,6 +629,11 @@ class AgyStdioClient:
         elif kind == "usage_update":
             session.usage = update
         elif kind == "tool_call" or kind == "tool_call_update":
+            if kind == "tool_call":
+                turn = self._streaming_turn.get(live_sid)
+                if (turn is not None and turn.collect_text and turn.pending
+                        and not self._text_errors.get(turn.sid) and self._has_unit_hook(turn)):
+                    self._flush_chunk_tail(turn)
             session.patch_tool_preview(update)
         # 其余（thought/plan/usage/session_info）只刷新活动，不进入正文。
         if kind != "agent_thought_chunk":
@@ -641,6 +646,17 @@ class AgyStdioClient:
             reason = str(getattr(exc, "reason", "") or "invalid")
             self._text_errors[turn.sid] = reason
             logger.error(f"[ACP agy] 流式正文单位不合法 reason={reason}")
+            return
+        self._emit_units(turn, units)
+
+    def _flush_chunk_tail(self, turn: AgyTurn) -> None:
+        """工具调用到来时刷出末尾已闭合但无尾换行的完整 § 信封。"""
+        try:
+            units, turn.pending = take_closed_units(turn.pending, flush_tail=True)
+        except TextUnitsError as exc:
+            reason = str(getattr(exc, "reason", "") or "invalid")
+            self._text_errors[turn.sid] = reason
+            logger.error(f"[ACP agy] 工具边界正文单位不合法 reason={reason}")
             return
         self._emit_units(turn, units)
 

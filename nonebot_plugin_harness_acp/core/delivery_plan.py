@@ -1,9 +1,13 @@
 """Build and validate live NB delivery plans without reconstructing persisted output."""
 from __future__ import annotations
 
+import asyncio
+from collections import deque
+from contextlib import suppress
 import hashlib
 import json
 from pathlib import Path
+import time
 
 from nonebot import logger
 
@@ -132,6 +136,100 @@ def observed_batch_contexts(*, tracker, run_id, units):
     plan, _ = build_batch_plan(units)
     _validate_observed_plan(tracker, run_id, plan)
     return [_context(tracker, run_id, entry['component_id']) for entry in plan['units']]
+
+
+def append_stream_unit(*, tracker, run_id: str | None, unit: dict, session_id: str | None = None) -> tuple[int, DeliveryContext]:
+    """流式即达份先落台账再发送；返回 (unit_index, DeliveryContext)。"""
+    if tracker is None or not run_id:
+        raise TerminalPlanError("no delivery ledger identity (tracker/run_id missing)")
+    try:
+        index = tracker.append_stream_unit(
+            delivery_id=run_id,
+            unit_builder=lambda i: _unit_plan_entry(unit, i),
+            session_id=session_id,
+        )
+    except Exception as exc:
+        raise TerminalPlanError(str(exc)) from exc
+    return index, _context(tracker, run_id, f"primary:{index}")
+
+
+class StreamDeliveryQueue:
+    """单轮流式正文串行发送队列。
+
+    - ``put`` 同步调用 ``callback.prepare`` 绑定控制与增量落账，再唤醒异步 worker 逐份发送；
+    - 相邻可见份按 ``interval_sec`` 节流；
+    - 单份发送异常记 ``_live_delivery_failed`` 并继续处理后续份，不崩读帧循环；
+    - ``finish`` 在正常收尾时等待在途队列排空，取消时中止等待。
+    """
+
+    def __init__(
+        self,
+        callback,
+        run_id: str,
+        sink: list[dict] | None = None,
+        *,
+        interval_sec: float = 0.0,
+        clock=time.monotonic,
+        sleep=asyncio.sleep,
+    ) -> None:
+        self.callback = callback
+        self.run_id = run_id
+        self.sink = sink
+        self.interval_sec = max(0.0, float(interval_sec or 0.0))
+        self._clock = clock
+        self._sleep = sleep
+        self.pending: deque[dict] = deque()
+        self.observed: list[dict] = []
+        self.task: asyncio.Task | None = None
+        self.last_at: float | None = None
+        self.disabled = False
+
+    def put(self, decision: dict) -> bool:
+        if self.callback is None or self.disabled:
+            return False
+        prepare = getattr(self.callback, "prepare", None)
+        if callable(prepare):
+            try:
+                prepare(decision, self.run_id)
+            except Exception:
+                # 增量落账失败：停用本轮即时外发，交给终态统一补发。
+                self.disabled = True
+                logger.warning(f"[ACP] 流式增量落账失败，本轮回退终态交付 run_id={self.run_id}", exc_info=True)
+                return False
+        self.observed.append(decision)
+        self.pending.append(decision)
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self._drain())
+        return True
+
+    async def _drain(self) -> None:
+        while self.pending:
+            decision = self.pending.popleft()
+            visible = bool(str(decision.get("body") or "").strip())
+            if visible and self.interval_sec > 0 and self.last_at is not None:
+                delay = self.interval_sec - (self._clock() - self.last_at)
+                if delay > 0:
+                    await self._sleep(delay)
+            try:
+                await self.callback(decision, self.run_id)
+            except Exception:
+                decision["_live_delivery_failed"] = True
+                logger.exception(f"[ACP] 即时流式决策处理失败 run_id={self.run_id}")
+            if self.sink is not None:
+                self.sink.append(decision)
+            if visible:
+                self.last_at = self._clock()
+
+    async def finish(self, *, cancelled: bool = False) -> None:
+        current = asyncio.current_task()
+        if cancelled or (current is not None and current.cancelling()):
+            if self.task is not None:
+                self.task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.task
+        else:
+            if self.task is not None:
+                await self.task
 
 
 def settle_expected(*, tracker, run_id, expected_state, reason=None):

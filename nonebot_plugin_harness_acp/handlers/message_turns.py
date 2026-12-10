@@ -487,6 +487,152 @@ class _SegmentPacer:
         self.completed_at = monotonic()
 
 
+def _build_stream_deliverer(
+    *,
+    bot: Bot,
+    target,
+    adapter_name: str,
+    user_id: str,
+    group_id: str | None,
+    is_private: bool,
+    delivery_generation: int,
+    fb_key: str,
+    deferred_relay: list,
+    suppresses_feedback: bool,
+    self_nickname: str | None = None,
+    log_tag: str = "ACP live",
+):
+    """构造单轮流式即时投递回调（prepare 同步落账／deliver 串行外发／state 终态去重）。
+
+    - prepare(decision, run_id)：段落刚闭合即同步增量落账（append_stream_unit），
+      失败直接抛出让 StreamDeliveryQueue 停用即时发送并回退终态统一交付；
+    - deliver(decision, run_id)：在串行队列中走同一套 primary/files/history/feedback 发送，
+      不执行开窗／收窗／任务锚等轮级控制（留给终态按完整决策顺序统一执行）；
+    - state：sent_any / outcomes / last_sent_at，供终态去重与衔接条间节流。
+    """
+    from types import SimpleNamespace
+
+    state: dict = {"sent_any": False, "outcomes": {}, "last_sent_at": None}
+    prepared: dict[int, tuple[int, object]] = {}
+
+    def delivery_is_current() -> bool:
+        return delivery_generation == _current_delivery_generation(
+            adapter_name, is_private, user_id, group_id,
+        )
+
+    def prepare(decision: dict, run_id: str) -> None:
+        if not delivery_is_current():
+            raise delivery_plan.TerminalPlanError("delivery generation stale before stream prepare")
+        pairs = delivery_plan.units_from_decisions([decision])
+        if pairs:
+            prepared[id(decision)] = delivery_plan.append_stream_unit(
+                tracker=_mcp.delivery_ledger, run_id=run_id, unit=pairs[0][1],
+            )
+
+    async def deliver(decision: dict, run_id: str) -> None:
+        if not delivery_is_current():
+            return
+        pairs = delivery_plan.units_from_decisions([decision])
+        if not pairs:
+            return
+        _, unit = pairs[0]
+        entry = prepared.pop(id(decision), None)
+        if entry is None:
+            entry = delivery_plan.append_stream_unit(
+                tracker=_mcp.delivery_ledger, run_id=run_id, unit=unit,
+            )
+        index, delivery = entry
+        body = unit["body"]
+        media_urls = list(unit["media_urls"])
+        file_paths = list(unit["file_paths"])
+        resolved_reply = resolve_reply(
+            _mcp.message_buffer,
+            adapter=adapter_name,
+            group_id=None if is_private else group_id,
+            owner_user_id=user_id if is_private else None,
+            reply_to=control_intent.control_value(decision, "reply_to"),
+            log_tag=log_tag,
+        )
+        run_ref = SimpleNamespace(run_id=run_id)
+        sent = await _send_terminal_primary(
+            run_ref, index, unit,
+            bot=bot, target=target,
+            reply_qq_message_id=resolved_reply.qq_message_id if resolved_reply else None,
+            reply_at_user_id=resolved_reply.reply_at_user_id if resolved_reply else None,
+            adapter_name=adapter_name,
+            delivery=delivery,
+        )
+        if not delivery_is_current():
+            return
+        if sent:
+            state["sent_any"] = True
+            state["last_sent_at"] = monotonic()
+        wrote_history = False
+        if sent and _mcp.message_buffer is not None:
+            buffered_content = send_result_history(sent, body)
+            if media_urls:
+                buffered_content = f"{buffered_content} [图片]".strip()
+            bot_nick = self_nickname if self_nickname is not None else await get_bot_nickname(bot)
+            if not delivery_is_current():
+                return
+            _mcp.message_buffer.append(
+                BufferedMessage(
+                    ts=_now_ms(),
+                    adapter=adapter_name,
+                    group_id=None if is_private else group_id,
+                    user_id=str(bot.self_id),
+                    nickname=bot_nick,
+                    content=buffered_content,
+                    origin=MessageOrigin.bot_output(),
+                    image_urls=[],
+                    is_bot=True,
+                    qq_message_id=getattr(sent, "primary_qq_message_id", None),
+                    private_owner_id=user_id if is_private else None,
+                )
+            )
+            wrote_history = True
+        _mark_history_component(
+            _mcp.delivery_ledger, run_id, sent,
+            wrote_history=wrote_history,
+            component_id=_history_component(index),
+        )
+        if sent and not is_private and group_id is not None and _mcp.active_sessions is not None:
+            reply_now = _now_ms()
+            _mcp.active_sessions.touch(adapter_name, group_id, now_ms=reply_now)
+            _mcp.active_sessions.mark_bot_replied(
+                adapter_name, group_id, now_ms=reply_now,
+                media_count=len(media_urls) + send_result_sticker_count(sent),
+                text=body,
+            )
+        if sent:
+            await _post_send_feedback(
+                key=fb_key, reply_text=body, bot=bot, target=target,
+                adapter_name=adapter_name, user_id=user_id, group_id=group_id,
+                is_private=is_private,
+                suppress_recursion=suppresses_feedback,
+                not_final=bool((decision or {}).get("not_final")),
+                deferred_relay=deferred_relay if getattr(sent, "msg_ids", None) else None,
+            )
+        files = await send_local_files(
+            bot=bot, target=target, file_paths=file_paths, adapter_name=adapter_name,
+            component_prefix=_batch_file_prefix(index), delivery=delivery,
+        )
+        if not delivery_is_current():
+            return
+        if files:
+            state["sent_any"] = True
+            state["last_sent_at"] = monotonic()
+        state["outcomes"][id(decision)] = ("sent" if (sent or files) else "failed", sent)
+        logger.info(
+            f"[{log_tag}] 即时发送第{index}份 adapter={adapter_name} "
+            f"group={group_id} private={is_private} ok={bool(sent or files)} "
+            f"text_len={len(body)} media={len(media_urls)} files={len(file_paths)}"
+        )
+
+    setattr(deliver, "prepare", prepare)
+    return deliver, state
+
+
 async def run_native_slash(*, bot, target, client, route, session_key, source_event_id, text, name):
     adapter, private, user, group = route
     generation = _current_delivery_generation(*route)
@@ -706,6 +852,16 @@ async def _run_passive_turn(
 
     # 纯文本正文协议：正文（含工具前的进度）走 分份回复契约，
     # 不再有独立旁白通道——interim echo 整路停用，避免同文发两遍。
+    _fb_key = _feedback_scope_key(adapter_name, is_private, user_id, group_id)
+    deferred_relay: list = []
+    _live_deliver, _live_state = _build_stream_deliverer(
+        bot=bot, target=target, adapter_name=adapter_name,
+        user_id=user_id, group_id=group_id, is_private=is_private,
+        delivery_generation=delivery_generation, fb_key=_fb_key,
+        deferred_relay=deferred_relay,
+        suppresses_feedback=(current_buffered is not None and current_buffered.origin.suppresses_feedback),
+        log_tag="ACP passive live",
+    )
     natural = bool(text.strip() and input_kwargs.get('acp_message_id'))
     memory_block = await _recall_memory(text, adapter_name=adapter_name, is_private=is_private,
                                         user_id=user_id, group_id=group_id, natural=natural)
@@ -731,6 +887,7 @@ async def _run_passive_turn(
             bot, adapter_name, f"私聊 {user_id}" if is_private else f"群 {group_id}",
             is_private=is_private, group_id=group_id,
         ),
+        stream_callback=_live_deliver,
     )
 
     # 与 reactive 同一规则：失败准入不推进聊天区水位，防止未推成功的行被跳过。
@@ -764,6 +921,14 @@ async def _run_passive_turn(
     # passive 路径下私聊总是显式对话,群聊已通过触发判断进得来,两边都该有可见反馈;
     # 配空 fallback_text 时静默,保留逃生口。
     if result.is_transport_error:
+        if getattr(result, "streamed_decisions", None):
+            logger.warning(
+                f"[ACP passive] 传输失败兜底跳过:本轮已有 "
+                f"{len(result.streamed_decisions)} 份即时发送 "
+                f"(group={group_id} is_private={is_private})"
+            )
+            _settle(result, "failed", "stream_after_partial")
+            return result
         if delivery_generation != _current_delivery_generation(adapter_name, is_private, user_id, group_id):
             return result
         fallback_text = misc_cfg.transport_error_fallback_text
@@ -784,6 +949,14 @@ async def _run_passive_turn(
         return result
 
     if result.parse_failed:
+        if getattr(result, "streamed_decisions", None):
+            logger.warning(
+                f"[ACP passive] 终态协议失败兜底跳过:本轮已有 "
+                f"{len(result.streamed_decisions)} 份即时发送 "
+                f"(group={group_id} reason={result.parse_failed_reason!r})"
+            )
+            _settle(result, "failed", "stream_after_partial")
+            return result
         _fail_terminal(result, "passive", group_id)
         if result.user_notice and delivery_generation == _current_delivery_generation(
                 adapter_name, is_private, user_id, group_id):
@@ -791,11 +964,14 @@ async def _run_passive_turn(
                                        adapter_name=adapter_name)
         return result
 
-    _fb_key = _feedback_scope_key(adapter_name, is_private, user_id, group_id)
+    streamed_ids = {
+        id(item) for item in (getattr(result, "streamed_decisions", None) or [])
+        if isinstance(item, dict)
+    }
     pairs = delivery_plan.units_from_decisions(result.terminal_decisions)
-    deferred_relay = []
     if not pairs:
-        _settle(result, "silent", "empty_output")
+        if not streamed_ids:
+            _settle(result, "silent", "empty_output")
         return result
     contexts = _observed_terminal_contexts(result, pairs, mode="passive", group_id=group_id)
     if contexts is None:
@@ -805,7 +981,14 @@ async def _run_passive_turn(
         return delivery_generation == _current_delivery_generation(adapter_name, is_private, user_id, group_id)
 
     pacer = _SegmentPacer(load_chat_config().reply_segment_interval_sec, delivery_is_current)
+    pacer.completed_at = _live_state["last_sent_at"]
     for index, ((decision, unit), delivery) in enumerate(zip(pairs, contexts, strict=True)):
+        live_outcome = _live_state["outcomes"].get(id(decision))
+        if id(decision) in streamed_ids and (
+            (live_outcome and live_outcome[0] == "sent")
+            or (live_outcome is None and not (decision or {}).get("_live_delivery_failed"))
+        ):
+            continue
         if not await pacer.before_segment():
             return result
         cleaned_text = unit["body"]
@@ -1125,6 +1308,16 @@ async def _run_reactive_turn(
     source_event_id = current_buffered.source_event_id if current_buffered is not None else None
 
     _turn_fb_key = _feedback_scope_key(adapter_name, False, user_id, group_id)
+    deferred_relay: list = []
+    _live_deliver, _live_state = _build_stream_deliverer(
+        bot=bot, target=target, adapter_name=adapter_name,
+        user_id=user_id, group_id=group_id, is_private=False,
+        delivery_generation=delivery_generation, fb_key=_turn_fb_key,
+        deferred_relay=deferred_relay,
+        suppresses_feedback=(current_buffered is not None and current_buffered.origin.suppresses_feedback),
+        self_nickname=self_nickname,
+        log_tag="ACP reactive live",
+    )
     natural = bool(text.strip() and input_kwargs.get('acp_message_id'))
     memory_block = await _recall_memory(text, adapter_name=adapter_name, is_private=False,
                                         user_id=user_id, group_id=group_id, natural=natural)
@@ -1149,6 +1342,7 @@ async def _run_reactive_turn(
         approval_callback=_make_approval_notify(
             bot, adapter_name, f"群 {group_id}", is_private=False, group_id=group_id,
         ),
+        stream_callback=_live_deliver,
     )
 
     _schedule_memory_ingest(result=result, natural=natural,
@@ -1166,6 +1360,13 @@ async def _run_reactive_turn(
         _settle(result, "cancelled", "interrupted")
         return result
     if result.is_transport_error:
+        if getattr(result, "streamed_decisions", None):
+            logger.warning(
+                f"[ACP reactive] 传输失败兜底跳过:本轮已有 "
+                f"{len(result.streamed_decisions)} 份即时发送 (group={group_id})"
+            )
+            _settle(result, "failed", "stream_after_partial")
+            return result
         if delivery_generation != _current_delivery_generation(adapter_name, False, user_id, group_id):
             return result
         if is_direct and (fallback_text := misc_cfg.transport_error_fallback_text):
@@ -1174,6 +1375,14 @@ async def _run_reactive_turn(
             )
         return result
     if result.parse_failed:
+        if getattr(result, "streamed_decisions", None):
+            logger.warning(
+                f"[ACP reactive] 终态协议失败兜底跳过:本轮已有 "
+                f"{len(result.streamed_decisions)} 份即时发送 "
+                f"(group={group_id} reason={result.parse_failed_reason!r})"
+            )
+            _settle(result, "failed", "stream_after_partial")
+            return result
         _fail_terminal(result, "reactive", group_id)
         if is_direct and result.user_notice and delivery_generation == _current_delivery_generation(
                 adapter_name, False, user_id, group_id):
@@ -1182,11 +1391,15 @@ async def _run_reactive_turn(
         return result
 
     logger.debug(f"[ACP reactive] decision raw: {preview_raw(result.raw_text)!r}")
+    streamed_ids = {
+        id(item) for item in (getattr(result, "streamed_decisions", None) or [])
+        if isinstance(item, dict)
+    }
     decisions = result.terminal_decisions or []
     pairs = delivery_plan.units_from_decisions(decisions)
-    deferred_relay = []
     if not any(decision.get("should_reply") for decision in decisions):
-        _settle(result, "silent", "empty_output")
+        if not streamed_ids:
+            _settle(result, "silent", "empty_output")
         return result
     # 轮级退窗：本组任一明确决策带了 should_exit_active，就整组生效一次，且必须在
     # 组内**最后一条发出之后**才真正收窗。逐份立即收窗会被后续份的“发言即开窗”
@@ -1221,7 +1434,7 @@ async def _run_reactive_turn(
     contexts = _observed_terminal_contexts(result, pairs, mode="reactive", group_id=group_id) if pairs else []
     if contexts is None:
         return result
-    sent_any = False
+    sent_any = bool(_live_state["sent_any"])
 
     def delivery_is_current() -> bool:
         # Clear can win while either the primary or a separate file is in flight.
@@ -1441,7 +1654,21 @@ async def _run_reactive_turn(
                 )
 
     pacer = _SegmentPacer(chat_cfg.reply_segment_interval_sec, delivery_is_current)
+    pacer.completed_at = _live_state["last_sent_at"]
     for unit_index, ((decision, unit), delivery) in enumerate(zip(pairs, contexts, strict=True)):
+        live_outcome = _live_state["outcomes"].get(id(decision))
+        if id(decision) in streamed_ids and (
+            (live_outcome and live_outcome[0] == "sent")
+            or (live_outcome is None and not (decision or {}).get("_live_delivery_failed"))
+        ):
+            sent_any = True
+            live_sent = live_outcome[1] if live_outcome else None
+            if live_sent:
+                await _apply_sent_controls(
+                    decision, live_sent, unit["body"], list(unit["media_urls"]),
+                    _now_ms(), write_history=False,
+                )
+            continue
         if not await pacer.before_segment():
             return result
         cleaned_reply_text = unit["body"]

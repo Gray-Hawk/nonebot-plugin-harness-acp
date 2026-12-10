@@ -17,12 +17,13 @@ from nonebot import logger
 from ...config import COMPAT_FIELDS
 from ...memory.recall import BLOCK_HEADER
 from .. import control_intent
+from ..chat_config import load_chat_config
 from ..chat_result import ChatResult
 from ..media_whitelist import inline_local_media_images
 from ..response_media import extract_response_media
 from ..inflight import make_inflight_key
 from ..delivery_ledger import DeliveryLedger, StaleGenerationError, make_scope_key
-from ..delivery_plan import build_batch_plan, build_single_plan, units_from_decisions
+from ..delivery_plan import StreamDeliveryQueue, build_batch_plan, build_single_plan, units_from_decisions
 from ..message_context import render_message_context_head
 from ..reply_sections import MAX_BODY_CHARS, TextUnitsError, decisions_from_text
 from ..session import session_manager
@@ -187,7 +188,7 @@ class ProductionHost:
     async def chat(self, *, tracker: DeliveryLedger | None, session_key, content, prompt_blocks,
                    scope, approval_callback, activity_callback, project_policy=False,
                    memory_block='', memory_ingest=False, native_command=None,
-                   turn_context=None, relay_parent=None):
+                   turn_context=None, relay_parent=None, stream_callback=None):
         def refusal(reason, user_notice=''):
             logger.warning(f'[ACP] turn refused: {reason}')
             return ChatResult(raw_text='', parse_failed=True, parse_failed_reason=reason, is_local_refusal=True,
@@ -241,6 +242,16 @@ class ProductionHost:
         observation = None
         foreground = None
         explicit_content = False
+        streamed_sink: list[dict] = []
+        stream_queue: StreamDeliveryQueue | None = None
+        stream_cancelled = False
+
+        def attach_streamed(chat_result: ChatResult) -> ChatResult:
+            if streamed_sink:
+                chat_result.streamed_decisions = list(streamed_sink)
+                if not chat_result.run_id:
+                    chat_result.run_id = run_id
+            return chat_result
 
         def observe(sid, terminal, receipt, matched):
             nonlocal observation, foreground
@@ -325,17 +336,58 @@ class ProductionHost:
                 return session_manager.issue_acp_mcp(session_key, route, scope['delivery_generation'] or 0,
                                                      scope['bot_self_id'])
 
-            raw, images = await self.candidate.chat(
-                session_key=session_key, content=content, system_prompt=prompt_blocks,
-                idempotency_key=idem, approval_callback=approval_callback, activity_callback=activity_callback,
-                on_completed=observe,
-                recover_compactions=memory_ingest,
-                **({'turn_context': dynamic} if dynamic else {}),
-                **({'issue_mcp': issue_mcp} if self.mcp_server is not None else {}),
-                **({'on_tool': on_standard_tool} if standard_control else {}),
-                **({'native_command': native_command} if native_command else {}),
-                **({'parent_session': parent_sid} if parent_sid else {}),
+            extension = getattr(wire, 'extension', None) if wire is not None else None
+            can_stream = (
+                stream_callback is not None
+                and scope['expect_structured']
+                and not basic_standard
+                and not native_command
+                and extension is not None
+                and 'stream_units' in getattr(extension, 'capabilities', frozenset())
             )
+            on_stream_unit = None
+            if can_stream:
+                interval_sec = getattr(stream_callback, 'interval_sec', None)
+                if interval_sec is None:
+                    interval_sec = load_chat_config().reply_segment_interval_sec
+                stream_queue = StreamDeliveryQueue(
+                    stream_callback, run_id, streamed_sink, interval_sec=interval_sec,
+                )
+
+                def on_stream_unit(unit_decision: dict) -> None:
+                    if not isinstance(unit_decision, dict) or not unit_decision.get('should_reply'):
+                        return
+                    body = str(unit_decision.get('body') or '').strip()
+                    if not body:
+                        return
+                    decision = dict(unit_decision)
+                    if control_key is not None:
+                        control_intent.bind_control(decision, control_key, queue=request.ready)
+                    else:
+                        decision['_control_bound'] = True
+                    decision['reply_to'] = control_intent.control_value(decision, 'reply_to')
+                    if stream_queue is not None and stream_queue.put(decision):
+                        request.before_control.append(decision)
+
+            try:
+                raw, images = await self.candidate.chat(
+                    session_key=session_key, content=content, system_prompt=prompt_blocks,
+                    idempotency_key=idem, approval_callback=approval_callback, activity_callback=activity_callback,
+                    on_completed=observe,
+                    recover_compactions=memory_ingest,
+                    **({'turn_context': dynamic} if dynamic else {}),
+                    **({'issue_mcp': issue_mcp} if self.mcp_server is not None else {}),
+                    **({'on_tool': on_standard_tool} if standard_control else {}),
+                    **({'native_command': native_command} if native_command else {}),
+                    **({'parent_session': parent_sid} if parent_sid else {}),
+                    **({'on_unit': on_stream_unit} if on_stream_unit is not None else {}),
+                )
+            except (CandidateInterrupted, StaleGenerationError):
+                stream_cancelled = True
+                raise
+            finally:
+                if stream_queue is not None:
+                    await stream_queue.finish(cancelled=stream_cancelled)
             if images and not explicit_content:
                 # Do not accept body-only delivery when the terminal is multimodal.
                 unobserved_state = 'failed'
@@ -373,6 +425,7 @@ class ProductionHost:
                 if pairs:
                     plan, components = build_batch_plan([unit for _, unit in pairs])
                 result = ChatResult(raw_text=raw, terminal_decisions=decisions,
+                                    streamed_decisions=list(streamed_sink) if streamed_sink else None,
                                     structured=decisions[0] if decisions else {'should_reply': False})
             else:
                 cleaned, media, files = ((raw, images, []) if explicit_content else
@@ -418,27 +471,27 @@ class ProductionHost:
             return ChatResult(raw_text='', is_interrupted=True, parse_failed=True)
         except CandidateInterrupted:
             unobserved_state = 'cancelled'
-            return ChatResult(raw_text='', is_interrupted=True, parse_failed=True)
+            return attach_streamed(ChatResult(raw_text='', is_interrupted=True, parse_failed=True))
         except StaleGenerationError:
             return stale()
         except TextUnitsError as exc:
             unobserved_state = 'failed'
-            return ChatResult(raw_text='', parse_failed=True, parse_failed_reason=f'text_{exc.reason}')
+            return attach_streamed(ChatResult(raw_text='', parse_failed=True, parse_failed_reason=f'text_{exc.reason}'))
         except ACPRequestError as exc:
             reason = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())[:240]
             logger.warning(f'[ACP] turn rejected (code={exc.code}): {reason}; no fallback or replay')
             if native_command:
                 return refusal('ACP native command rejected', f'ACP 命令被对端拒绝（{exc.code}）：{reason}')
-            return ChatResult(raw_text='', parse_failed=True, is_transport_error=True)
+            return attach_streamed(ChatResult(raw_text='', parse_failed=True, is_transport_error=True))
         except (ACPError, sqlite3.Error, ValueError, OSError) as exc:
             if native_command and isinstance(exc, CandidateFailed):
                 # Surface committed command diagnostics without marking the operation successful.
                 unobserved_state = 'failed'
-                return ChatResult(raw_text='', parse_failed=True, user_notice=exc.output.strip()[:MAX_BODY_CHARS])
+                return attach_streamed(ChatResult(raw_text='', parse_failed=True, user_notice=exc.output.strip()[:MAX_BODY_CHARS]))
             code = getattr(exc, 'code', None)
             reason = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())[:240]
             logger.warning(f'[ACP] turn failed ({type(exc).__name__}, code={code}): {reason}; no fallback or replay')
-            return ChatResult(raw_text='', parse_failed=True, is_transport_error=True)
+            return attach_streamed(ChatResult(raw_text='', parse_failed=True, is_transport_error=True))
         finally:
             if not published:
                 settle_intent(unobserved_state)

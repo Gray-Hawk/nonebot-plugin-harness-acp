@@ -76,8 +76,18 @@ def _line_offsets(lines: list[str]) -> list[int]:
     return offsets
 
 
-def take_closed_units(text: str, *, max_body_chars: int = MAX_BODY_CHARS) -> tuple[list[str], str]:
-    """流式增量：取出已经闭合的正文单位，返回 ``(units, remainder)``。"""
+def take_closed_units(
+    text: str,
+    *,
+    max_body_chars: int = MAX_BODY_CHARS,
+    flush_tail: bool = False,
+) -> tuple[list[str], str]:
+    """流式增量：取出已经闭合的正文单位，返回 ``(units, remainder)``。
+
+    ``flush_tail=True`` 仅用于文本阶段自然停顿（如 ``tool_call`` 到达）：若最后一行
+    无尾换行但整行恰好是 ``§`` 且与前面开口构成偶数闭合对，允许立刻闭合吐出，
+    避免工具调用前最后一段完整信封被滞留到后续文本或终态。
+    """
     source = text or ""
     raw, origin = _normalize_with_origin(source)
     if not raw:
@@ -85,6 +95,10 @@ def take_closed_units(text: str, *, max_body_chars: int = MAX_BODY_CHARS) -> tup
     lines = raw.split("\n")
     # 最后一行没有换行终结时不能当整行标记（可能是 §B 的前半截）。
     ended = len(lines) if raw.endswith("\n") else len(lines) - 1
+    if flush_tail and ended < len(lines) and lines[-1] == SEPARATOR:
+        prior_marks = sum(1 for index in range(ended) if lines[index] == SEPARATOR)
+        if prior_marks % 2 == 1:
+            ended = len(lines)
     positions = [index for index in range(ended) if lines[index] == SEPARATOR]
     if not positions:
         # 流式阶段没有标记很正常（半截正文／还没开始信封）：不告警、原样留给下一次，
@@ -110,4 +124,6 @@ def take_closed_units(text: str, *, max_body_chars: int = MAX_BODY_CHARS) -> tup
     # 还没闭合的开口标记（奇数个）从它自己开始留给下一次；全部闭合则从上一次闭合
     # 行之后留给下一次（那里只可能是下一份的开头或游离正文）。
     consumed = positions[-1] if len(positions) % 2 == 1 else positions[-1] + 1
+    if consumed >= len(lines):
+        return units, ""
     return units, source[origin[_line_offsets(lines)[consumed]] :]
