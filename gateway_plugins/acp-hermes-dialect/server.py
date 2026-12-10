@@ -21,9 +21,12 @@ DIALECT = {'dialect': 'hermes-acp-dialect', 'dialectVersion': 1}
 DIALECT_KEY = 'nousresearch.com/hermesDialect'
 
 
-def wire(app, adapter, *, prompts=None, editor_context=None):
+def wire(app, adapter, *, prompts=None, editor_context=None, insertions=None):
     if any(resource.canonical == PATH for resource in app.router.resources()):
         return
+    # Every approval this bridge answers is settled by a timer on this gateway loop.
+    from . import session_always
+    session_always.bind_loop()
     sockets = set()
     if prompts is not None:
         prompts.adapter = adapter
@@ -33,7 +36,7 @@ def wire(app, adapter, *, prompts=None, editor_context=None):
 
     async def standard(request):
         return await websocket(request, adapter.gateway_runner, sockets, prompts=prompts, standard=True,
-                               editor_context=editor_context)
+                               editor_context=editor_context, insertions=insertions)
 
     async def shutdown(_app):
         await asyncio.gather(*(ws.close(code=1001, message=b'gateway shutdown', drain=False) for ws in tuple(sockets)))
@@ -43,7 +46,7 @@ def wire(app, adapter, *, prompts=None, editor_context=None):
     app.on_shutdown.append(shutdown)
 
 
-async def websocket(request, runner, sockets, *, prompts=None, standard=False, editor_context=None):
+async def websocket(request, runner, sockets, *, prompts=None, standard=False, editor_context=None, insertions=None):
     token = get_scoped_secret('ACP_HERMES_DIALECT_TOKEN', '')
     auth = request.headers.getall('Authorization', [])
     if not has_usable_secret(token, min_length=32):
@@ -122,7 +125,7 @@ async def websocket(request, runner, sockets, *, prompts=None, standard=False, e
               'hermes/approval/respond': partial(native.respond, kind='approval'),
               'hermes/clarify/respond': partial(native.respond, kind='clarify')}
     if standard:
-        return await standard_dispatch(ws, native, transport, sockets, prompts, editor_context)
+        return await standard_dispatch(ws, native, transport, sockets, prompts, editor_context, insertions)
     try:
         async for message in ws:
             if message.type is not WSMsgType.TEXT:

@@ -315,6 +315,17 @@ YAML_SPECS: dict[str, list[Any]] = {
                 "# 容错：整档校验失败时保留上一次有效快照，不会中断现有服务。",
             ]
         ),
+        _Section("Gemini 严格模式（重启生效）"),
+        _Key(
+            "gemini_strict_mode",
+            False,
+            [
+                "严格模式总开关：true = 只响应 user_lists.yaml 显式 master_users 中主人的私聊，其余私聊与全部群聊静默跳过；false = 保持现有行为。",
+                "严格模式只认显式 master_users（缺省或空集时拒绝所有用户，不回退 admin_users）；入站消息、命令、通知、主动巡查与统一闲置扫描同口径。",
+                "与系统提示词共用启动期快照：修改后需重启 NB 生效，/reload-config 不会热切换。",
+            ],
+            type_="bool",
+        ),
         _Section("私聊触发"),
         _Key(
             "private_trigger",

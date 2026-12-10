@@ -7,9 +7,12 @@ from gateway.platforms.api_server_fire_startup import runner_is_draining
 from gateway.session_api import bind_api_steps, declared_api_session, restore_api_session, run_steps_off_loop
 from gateway.session_authorities import require_active_authority, require_serving
 from gateway.session_contract import SessionActor, SessionRef, Submission
+from gateway.session_local import commit_local_session
 from gateway.session_runtime_workers import track_mutation, tracked_write
-from hermes_state_runtime import RuntimeStoreError, get_session_admission
+from persistence.core.errors import AuthorityRefusal
 
+from . import store as persistence
+from . import session_always
 from . import turn_context
 from .events import PRINCIPAL, event_payload
 from .rpc import invalid
@@ -37,7 +40,7 @@ class NativeConnection:
             if self.editor:
                 capabilities.add('session:create')
             actor = SessionActor(PRINCIPAL, authority.profile_id, frozenset(capabilities), uuid.uuid4().hex)
-            self.transport.db = authority.db
+            self.transport.db = persistence.store(authority)
             authority.events[actor.transport_id] = self.transport
             self.authority, self.actor = authority, actor
         require_serving(self.authority)
@@ -46,7 +49,6 @@ class NativeConnection:
     async def new_editor(self, params):
         from gateway.session_local import stage_local_session
         from gateway.session_local_recovery import restore_local_session
-        from hermes_state_local import commit_local_session
 
         self.require_admission_open()
         authority, actor = self.connect()
@@ -58,16 +60,18 @@ class NativeConnection:
         launch = {'request_id': uuid.uuid4().hex, 'source': 'acp', 'cwd': params['cwd'],
                   'editor': {'mcp_servers': params.get('mcpServers') or [], 'edit_approval_policy': 'ask'}}
         receipt = await asyncio.to_thread(stage_local_session, authority, actor, launch)
-        await tracked_write(authority, lambda: commit_local_session(authority.db, epoch=authority.epoch, receipt=receipt))
+        await tracked_write(authority, lambda: commit_local_session(
+            persistence.store(authority), epoch=authority.epoch, receipt=receipt))
         ref = restore_local_session(authority, receipt['session_id'])
         if text is not None:
             await self.install_append(authority, ref, text, combined=combined)
         await self.attach(authority, actor, ref)
+        session_always.track_session(ref.session_id)
         return {'sessionId': ref.session_id}
 
     def require_admission_open(self, _conn=None):
         if runner_is_draining(self.runner):
-            raise RuntimeStoreError('runtime_draining')
+            raise AuthorityRefusal('runtime_draining')
 
     async def new(self, params):
         params = self.setup(params, resume=False)
@@ -84,6 +88,7 @@ class NativeConnection:
         if text is not None:
             await self.install_append(authority, ref, text, combined=combined)
         await self.attach(authority, actor, ref)
+        session_always.track_session(sid)
         return {'sessionId': sid}
 
     def setup(self, params, *, resume):
@@ -110,12 +115,12 @@ class NativeConnection:
         if meta is not None and not isinstance(meta, dict):
             raise invalid('invalid_session_metadata', field='_meta')
         if isinstance(remaining.get('systemPrompt'), dict) and not self.preview_capabilities['systemPrompt']:
-            raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt')
+            raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt')
         return remaining
 
     def require_prompts(self):
         if self.prompts is None:
-            raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt')
+            raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt')
         self.prompts.require_available()
         return self.prompts
 
@@ -125,10 +130,10 @@ class NativeConnection:
         async def install():
             live = authority.sessions.get(ref.session_id)
             if live is None:
-                raise RuntimeStoreError('not_found')
+                raise AuthorityRefusal('not_found')
             async with live.mutation_lock:
                 if authority.sessions.get(ref.session_id) is not live:
-                    raise RuntimeStoreError('not_found')
+                    raise AuthorityRefusal('not_found')
 
                 def write():
                     require_serving(authority)
@@ -149,7 +154,6 @@ class NativeConnection:
         from gateway.session_local_mcp import resume_editor_mcp
         from gateway.session_local_recovery import restore_local_session
         from gateway.session_mutations import mutate_session
-        from hermes_state_local import local_receipt
 
         options = self.setup(params, resume=True)
         sid = options.get('sessionId')
@@ -157,22 +161,25 @@ class NativeConnection:
             raise invalid('unsupported_resume_options')
         text = parse_append(options.get('systemPrompt'), preview=True)
         authority, actor = self.connect()
-        receipt = await asyncio.to_thread(local_receipt, authority.db, sid)
-        if receipt['principal_id'] != actor.subject or receipt['policy']['source'] != 'acp':
-            raise RuntimeStoreError('not_found')
+        st = persistence.store(authority)
+        if await asyncio.to_thread(persistence.session_row, st, sid) is None:
+            raise AuthorityRefusal('not_found')
+        binding = await asyncio.to_thread(st.bindings.receipt, sid)
+        if binding.principal_id != actor.subject or binding.policy.get('source') != 'acp':
+            raise AuthorityRefusal('not_found')
         ref = restore_local_session(authority, sid)
         authority.authorize(actor, ref, 'session:control')
         servers = params.get('mcpServers') or []
-        if servers or receipt['policy'].get('editor_mcp_json'):
+        if servers or binding.policy.get('editor_mcp_json'):
             payload = {'mcp_servers': servers}
             try:
                 if not servers:
-                    raise RuntimeStoreError('acp_mcp_policy_conflict')  # v2 replaces the selection, including removal.
+                    raise AuthorityRefusal('acp_mcp_policy_conflict')  # v2 replaces the selection, including removal.
                 await asyncio.to_thread(resume_editor_mcp, authority, ref, payload)
-            except RuntimeStoreError as exc:
+            except AuthorityRefusal as exc:
                 if exc.reason != 'acp_mcp_policy_conflict':
                     raise
-                row = await asyncio.to_thread(authority.db.get_session, sid)
+                row = await asyncio.to_thread(persistence.session_row, st, sid)
                 await mutate_session(authority, actor, ref, {
                     'session_id': sid, 'request_id': uuid.uuid4().hex, 'operation': 'editor_mcp',
                     'expected_revision': row['runtime_revision'], 'expected_generation': row['runtime_generation'],
@@ -183,7 +190,9 @@ class NativeConnection:
             await self.install_append(authority, ref, text, combined=combined)
         else:
             await asyncio.to_thread(self.check_saved_append, authority, ref)
-        return await self.attach(authority, actor, ref)
+        snapshot = await self.attach(authority, actor, ref)
+        session_always.track_session(sid)
+        return snapshot
 
     async def resume(self, params):
         params = self.setup(params, resume=True)
@@ -193,19 +202,21 @@ class NativeConnection:
         text = parse_append(params.get('systemPrompt'), preview=self.preview_capabilities is not None)
         authority, actor = self.connect()
         sid = params['sessionId']
+        st = persistence.store(authority)
         if (not isinstance(sid, str) or SESSION_ID.fullmatch(sid) is None
-                or await asyncio.to_thread(declared_api_session, authority.db, sid) != sid):
-            raise RuntimeStoreError('not_found')
+                or await asyncio.to_thread(declared_api_session, st, sid) != sid):
+            raise AuthorityRefusal('not_found')
         ref = restore_api_session(authority, sid)
         if text is not None:
             await self.install_append(authority, ref, text)
         else:
             await asyncio.to_thread(self.check_saved_append, authority, ref)
         snapshot = await self.attach(authority, actor, ref)
+        session_always.track_session(sid)
         handle = snapshot.handle
         owned = []
         for item in snapshot.pending:
-            row = await asyncio.to_thread(get_session_admission, authority.db, admission_id=item.admission_id)
+            row = await asyncio.to_thread(persistence.admission, st, item.admission_id)
             if row is not None and row['principal_id'] == PRINCIPAL:
                 owned.append(item)
         result = {'sessionId': sid, 'executionState': handle.execution_state,
@@ -273,7 +284,7 @@ class NativeConnection:
 
     async def continue_turn(self, params):
         if not self.preview_capabilities.get('continuation') or not turn_context.continuation_available():
-            raise RuntimeStoreError('continuation_unavailable')
+            raise AuthorityRefusal('continuation_unavailable')
         meta = params.get('_meta')
         if (params.keys() != {'sessionId', '_meta'} or not isinstance(meta, dict)
                 or meta.keys() != {'nousresearch.com/turn'}
@@ -297,7 +308,7 @@ class NativeConnection:
 
     def require_submission(self, sid, key):
         if not isinstance(sid, str) or sid not in self.subscriptions:
-            raise RuntimeStoreError('not_attached', field='sessionId')
+            raise AuthorityRefusal('not_attached', field='sessionId')
         if not isinstance(key, str) or not key.strip() or len(key) > 256:
             raise invalid('invalid_request_id', field='requestId')
         require_unicode(key, 'requestId')
@@ -306,33 +317,44 @@ class NativeConnection:
         self.require_admission_open()
         authority, actor = self.connect()
         ref = SessionRef(authority.profile_id, sid)
+        # The insertion receipt is durable inside this process. A session that executes in a
+        # managed worker would produce it in another process, so refuse it before any commit
+        # instead of answering an insertion this side cannot witness.
+        from gateway.session_managed_worker import managed_policy
+        try:
+            managed = managed_policy(authority, ref)
+        except AuthorityRefusal as exc:
+            # The native policy check refuses a non-CLI local session with its own reason.
+            # The dialect's contract is one reason for "this backend cannot witness the
+            # insertion", so map it at the same pre-commit boundary.
+            if exc.reason == 'unsupported_managed_policy':
+                raise AuthorityRefusal('unsupported_execution_backend') from None
+            raise
+        if managed is not None:
+            raise AuthorityRefusal('unsupported_execution_backend')
         # Model-config reads can flush usage and must not nest inside the admission transaction.
         requires_append = await asyncio.to_thread(self.check_saved_append, authority, ref)
         parent = context.get('continuation_v1') if context is not None else None
-        inserted = False
-
-        def authorize_write(conn):
-            nonlocal inserted
-            self.require_admission_open(conn)
-            if requires_append:
-                self.require_prompts()
-            if parent is not None:
-                require_latest_completion(conn, sid, actor.subject, parent)
-            inserted = True
+        self.require_admission_open()
+        if requires_append:
+            self.require_prompts()
+        if parent is not None:
+            # 1.0 has no in-transaction caller hook; the parent's durable state is read here,
+            # under the route lock the admission itself takes. A continuation needs the
+            # admitted-turn seam, which 1.0 does not have, so this path is unreachable there.
+            await asyncio.to_thread(require_latest_completion, persistence.store(authority), sid, actor.subject, parent)
 
         payload = {'text': text}
         if attachments:
             payload['attachments'] = attachments
-        receipt = await authority.submit(actor, Submission(key, ref, payload, 'queue'),
-                                         _authorize_write=authorize_write,
-                                         **({'_turn_extension': context} if context is not None else {}))
-        if inserted and stage_editor is not None:
+        receipt = await authority.submit(actor, Submission(key, ref, payload, 'queue'))
+        if stage_editor is not None:
             stage_editor(authority, ref, receipt.admission_id)
         return {'sessionId': sid, 'requestId': key, **receipt_fields(receipt),
                 'metadata': {'receiptKind': 'nativeAdmission', 'standardInsertionReceipt': False}}
 
     def check_saved_append(self, authority, ref):
-        if SystemPrompts.saved(authority.db, ref.session_id)['client'] is not None:
+        if SystemPrompts.saved(persistence.store(authority), ref.session_id)['client'] is not None:
             self.require_prompts()
             return True
         return False
@@ -342,9 +364,11 @@ class NativeConnection:
             raise invalid('session_id_required', field='sessionId')
         sid = params['sessionId']
         if sid not in self.subscriptions:
-            raise RuntimeStoreError('not_attached', field='sessionId')
+            raise AuthorityRefusal('not_attached', field='sessionId')
         authority, actor = self.connect()
         await authority.detach(actor, self.subscriptions.pop(sid))
+        # An explicit close is the session's end: its session-scoped approvals die with it.
+        session_always.revoke_session(sid)
         if self.preview_capabilities is not None:
             return {'_meta': {'nousresearch.com/detached': True}}
         return {'sessionId': sid, 'detached': True}
@@ -354,14 +378,14 @@ class NativeConnection:
             raise invalid('session_and_admission_required')
         sid, aid = params['sessionId'], params['admissionId']
         if not isinstance(sid, str) or sid not in self.subscriptions:
-            raise RuntimeStoreError('not_attached', field='sessionId')
+            raise AuthorityRefusal('not_attached', field='sessionId')
         if not isinstance(aid, str) or not aid or len(aid) > 256:
             raise invalid('invalid_admission_id', field='admissionId')
         require_unicode(aid, 'admissionId')
         authority, actor = self.connect()
-        row = await asyncio.to_thread(get_session_admission, authority.db, admission_id=aid)
+        row = await asyncio.to_thread(persistence.admission, persistence.store(authority), aid)
         if row is None or row['target_session_id'] != sid or row['principal_id'] != PRINCIPAL:
-            raise RuntimeStoreError('not_found')
+            raise AuthorityRefusal('not_found')
         return authority, actor, SessionRef(authority.profile_id, sid), row
 
     async def receipt(self, params):
@@ -379,12 +403,12 @@ class NativeConnection:
                 receipt = await authority.cancel_queued(actor, ref, aid)
                 if receipt.outcome == 'cancelled':
                     action = 'cancelQueued'
-            except RuntimeStoreError as exc:
+            except AuthorityRefusal as exc:
                 if exc.reason != 'stale_generation':
                     raise
                 receipt = await authority.receipt(actor, ref, aid)
         if receipt.status == 'unknown':
-            raise RuntimeStoreError('unknown_execution')
+            raise AuthorityRefusal('unknown_execution')
         if receipt.status == 'started':
             await authority.interrupt(actor, ref, receipt.execution_generation)
             action = 'interruptRequested'
@@ -396,7 +420,7 @@ class NativeConnection:
         if set(params) != {'sessionId', 'admissionId', 'executionGeneration', 'promptId', field}:
             raise invalid('invalid_control_params')
         value = params[field]
-        if kind == 'approval' and value not in ('once', 'deny'):
+        if kind == 'approval' and value not in ('once', 'session', 'deny'):
             raise invalid('unsupported_approval_choice', field='choice')
         if kind == 'clarify' and (not isinstance(value, str) or len(value) > 16_384):
             raise invalid('invalid_clarify_answer', field='answer')
@@ -406,7 +430,7 @@ class NativeConnection:
         generation = params['executionGeneration']
         expected = await authority.receipt(actor, ref, row['admission_id'])
         if type(generation) is not int or expected.status != 'started' or expected.execution_generation != generation:
-            raise RuntimeStoreError('stale_generation')
+            raise AuthorityRefusal('stale_generation')
         return await authority.respond(actor, ref, generation, params['promptId'], {field: value}, kind=kind)
 
     async def disconnect(self):
@@ -415,7 +439,7 @@ class NativeConnection:
                 for subscription in self.subscriptions.values():
                     try:
                         await self.authority.detach(self.actor, subscription)
-                    except RuntimeStoreError as exc:
+                    except AuthorityRefusal as exc:
                         if exc.reason != 'not_found':
                             raise
             finally:
@@ -423,22 +447,23 @@ class NativeConnection:
                 self.subscriptions.clear()
 
 
-def require_latest_completion(conn, sid, principal, parent):
-    # The store calls this inside the same transaction as the insert, and only for a new key.
-    # A newer admission of any status or principal spends the parent; exact replays bypass this.
-    if conn.execute('''
-        SELECT 1 FROM session_admissions AS parent
-        JOIN sessions AS target ON target.id = parent.target_session_id
-        WHERE parent.admission_id = ? AND parent.target_session_id = ? AND parent.principal_id = ?
-          AND parent.status = 'terminal' AND parent.outcome = 'completed'
-          AND parent.generation = ? AND parent.generation = target.runtime_generation
-          AND NOT EXISTS (
-              SELECT 1 FROM session_admissions AS newer
-              WHERE newer.target_session_id = parent.target_session_id AND newer.seq > parent.seq
-                AND newer.status IN ('queued', 'started', 'unknown', 'terminal')
-          )
-    ''', (parent['admission_id'], sid, principal, parent['generation'])).fetchone() is None:
-        raise RuntimeStoreError('stale_continuation_parent', field='previousAdmissionId')
+def require_latest_completion(store, sid, principal, parent):
+    """The newest admission of the session must be this continuation's completed parent.
+
+    Reads the same durable state the store's insert would have checked: a newer admission of
+    any status or principal spends the parent; an exact replay of the parent itself does not.
+    """
+    row = persistence.admission(store, parent['admission_id'])
+    if row is None or row['target_session_id'] != sid or row['principal_id'] != principal:
+        raise AuthorityRefusal('stale_continuation_parent', field='previousAdmissionId')
+    session = persistence.session_row(store, sid)
+    generation = session['runtime_generation'] if session is not None else None
+    if (row['status'] != 'terminal' or row['outcome'] != 'completed'
+            or row['generation'] != parent['generation'] or parent['generation'] != generation):
+        raise AuthorityRefusal('stale_continuation_parent', field='previousAdmissionId')
+    newer = [item for item in persistence.admissions(store, sid, pending_only=False) if item['seq'] > row['seq']]
+    if newer:
+        raise AuthorityRefusal('stale_continuation_parent', field='previousAdmissionId')
 
 
 def receipt_fields(receipt):

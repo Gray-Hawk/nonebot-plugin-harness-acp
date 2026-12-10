@@ -25,7 +25,7 @@ require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
 
 from .. import mcp as _mcp  # lazy access to runtime singletons
-from ..core.chat_config import load_chat_config
+from ..core.chat_config import gemini_strict_mode, load_chat_config
 from ..core.bg_tasks import spawn_bg_task
 from ..core.inflight import make_inflight_key
 from ..core.session import session_domain
@@ -108,6 +108,9 @@ def register_proactive_activation() -> None:
         ):
             return
         cfg = load_chat_config()
+        # Gemini 严格模式：群主动巡查整体停用（启动期快照，重启生效）。
+        if gemini_strict_mode():
+            return
         if cfg.proactive_interval_sec <= 0:
             return
         # 延迟导入:handlers 依赖 mcp 运行时单例,模块级互import 会成环

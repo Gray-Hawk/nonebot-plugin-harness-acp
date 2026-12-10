@@ -3,5 +3,7 @@ version: 1.0.0
 description: Hermes ACP v2 bridge and retained legacy dialect endpoint
 provides_hooks:
   - pre_llm_call
+  - post_approval_response
+  - on_session_finalize
 requires_env:
   - ACP_HERMES_DIALECT_TOKEN

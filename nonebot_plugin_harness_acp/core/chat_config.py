@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from ..config import resolve_custom_dir
 from .config_fields import (
@@ -18,6 +19,7 @@ from .config_templates import CHAT_CONFIG_TEMPLATE
 
 @dataclass(frozen=True)
 class ChatConfig:
+    gemini_strict_mode: bool = False  # 重启生效，启动期快照
     reply_debounce_sec: float = 3.0
     reply_segment_interval_sec: float = 3.0
     private_trigger: str = "all"
@@ -80,6 +82,7 @@ class ChatConfig:
 
 def parse_chat_config(doc: dict) -> ChatConfig:
     return ChatConfig(
+        gemini_strict_mode=bool_field(doc, "gemini_strict_mode", False),
         reply_debounce_sec=float_field(doc, "reply_debounce_sec", 3.0),
         reply_segment_interval_sec=float_field(doc, "reply_segment_interval_sec", 3.0, min_v=0.0),
         private_trigger=choice_field(doc, "private_trigger", "all", ("all", "allowlist")),
@@ -126,6 +129,19 @@ _store = ConfigSnapshotStore(
 def load_chat_config() -> ChatConfig:
     """返回启动或最近一次手动重载后的缓存快照。"""
     return _store.get()
+
+
+@lru_cache(maxsize=1)
+def gemini_strict_mode() -> bool:
+    """启动期定型的 Gemini 严格模式开关（缺省 false）。
+
+    与 ``misc_config.startup_command_prefix`` 同一“启动定型、重启生效”模式：
+    首次读取（插件运行期第一条入站／系统提示拼装）缓存取值，之后
+    ``/reload-config`` 只换配置快照、不重跑启动初始化，因此本函数不跟随。
+    入站门禁与 systemPrompt 投影必须共用这一份取值，避免热重载后“门禁换了、
+    提示词还是旧的”的半更新状态；重启（新进程）自然重新定型。
+    """
+    return load_chat_config().gemini_strict_mode
 
 
 def idle_actions_enabled(cfg: ChatConfig | None = None, *, scanner=None) -> bool:

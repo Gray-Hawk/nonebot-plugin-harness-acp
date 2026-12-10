@@ -156,7 +156,7 @@ class SystemPromptTest(unittest.IsolatedAsyncioTestCase):
                 (append()['systemPrompt'], 'invalid_system_prompt_content'),
                 (append(' \n ')['systemPrompt'], 'invalid_system_prompt_text'),
                 (append('\ud800')['systemPrompt'], 'invalid_unicode'),
-                (append('x' * 4001)['systemPrompt'], 'system_prompt_too_large'),
+                (append('x' * 9001)['systemPrompt'], 'system_prompt_total_too_large'),
                 (append('<!-- hermes-plugin-sections:end -->')['systemPrompt'], 'invalid_system_prompt_text'),
                 ({'mode': 'append', 'content': [{'type': 'resource', 'uri': 'file:///nope'}]},
                  'invalid_system_prompt_content'),
@@ -177,15 +177,21 @@ class SystemPromptTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('result', await peer.call('session/new', {'systemPrompt': None}))
                 self.assertIn('result', await peer.call('session/resume', {'sessionId': sid, 'systemPrompt': None}))
 
-    async def test_combined_native_and_client_budget_refused_before_new(self):
+    async def test_combined_native_and_client_prompt_is_segmented_before_new(self):
         async with model_gateway(agent_config={'system_prompt': 'p' * 4000}) as (client, authority, _, _, _):
             before = {r['id'] for r in authority.db.list_sessions_rich()}
             async with socket(client) as ws:
                 peer = Peer(ws)
                 await peer.call('initialize', INITIALIZE)
-                refused = await peer.call('session/new', append('not dropped silently'))
-                self.assertEqual(refused.get('error', {}).get('data', {}).get('reason'), 'system_prompt_too_large')
-                self.assertEqual({r['id'] for r in authority.db.list_sessions_rich()}, before)
+                created = await peer.call('session/new', append('not dropped silently'))
+                self.assertIn('result', created, created)
+                sid = created['result']['sessionId']
+                record = authority.db.sessions.get_model_config_value(
+                    sid, 'acp-hermes-dialect.systemPrompt.v1')
+                self.assertEqual(len(record['segments']), 2)
+                self.assertTrue(all(len(segment) <= 4000 for segment in record['segments']))
+                self.assertTrue(record['section'].endswith('not dropped silently'))
+                self.assertEqual({r['id'] for r in authority.db.list_sessions_rich()}, before | {sid})
 
     async def test_unavailable_section_withdraws_capability_and_refuses_append(self):
         async with gateway() as (client, _, manager, _):

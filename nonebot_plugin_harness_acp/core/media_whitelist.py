@@ -60,33 +60,51 @@ def allowed_roots() -> list[Path]:
     return resolved
 
 
-def validate_local_file(raw_path: str, *, max_bytes: int) -> Path | None:
-    """白名单判定: resolve 后落在白名单根内 + 已存在的普通文件 + 不超尺寸。
+def is_image_path(raw_path: str | Path) -> bool:
+    """图片扩展名判定：图片走图片消息通道，不能被当成文件上传发出去。"""
+    return Path(str(raw_path)).suffix.lower() in _IMAGE_MIME
 
-    任何一步不过都返回 None(调用方退回占位符/跳过), 不区分原因——
-    区分原因只值一条 debug 日志, 不值得让调用方分支。
+
+def resolve_local_file(raw_path: str, *, max_bytes: int) -> tuple[Path | None, str | None]:
+    """白名单判定的可解释版本：返回 (path, None) 或 (None, 给调用方看的原因)。
+
+    判定顺序固定：可解析 → 绝对路径 → 存在 → 普通文件 → 尺寸 → 白名单根。
+    失败原因只描述本地事实；白名单根必须回报，否则模型无法知道该把文件放到哪里。
     """
+    raw = (raw_path or "").strip()
+    if not raw:
+        return None, "empty path"
     try:
-        p = Path(os.path.expanduser(raw_path.strip().strip('"').strip("'")))
+        p = Path(os.path.expanduser(raw.strip('"').strip("'")))
     except (OSError, RuntimeError, ValueError):
-        return None
+        return None, "path cannot be parsed"
     if not p.is_absolute():
-        return None
+        return None, "path must be absolute"
     try:
-        resolved = p.resolve(strict=True)  # 解 symlink, 不存在即 None
+        resolved = p.resolve(strict=True)  # 解 symlink；不存在即失败
+    except FileNotFoundError:
+        return None, "file does not exist"
     except (OSError, RuntimeError, ValueError):
-        return None
+        return None, "path cannot be resolved"
     if not resolved.is_file():
-        return None
+        return None, "path is not a regular file"
     try:
-        if resolved.stat().st_size > max_bytes:
-            return None
+        size = resolved.stat().st_size
     except OSError:
-        return None
-    for root in allowed_roots():
+        return None, "file cannot be read"
+    if size > max_bytes:
+        return None, f"file is larger than the {max_bytes}-byte limit"
+    roots = allowed_roots()
+    for root in roots:
         if resolved == root or root in resolved.parents:
-            return resolved
-    return None
+            return resolved, None
+    allowed = os.pathsep.join(str(root) for root in roots) or "(none configured)"
+    return None, f"path is outside the allowlisted roots: {allowed}"
+
+
+def validate_local_file(raw_path: str, *, max_bytes: int) -> Path | None:
+    """白名单判定的布尔薄壳：调用方只需要放行/拒绝时用（判定见 resolve_local_file）。"""
+    return resolve_local_file(raw_path, max_bytes=max_bytes)[0]
 
 
 def _image_to_data_url(path: Path) -> str | None:

@@ -59,6 +59,30 @@ class DeliveryClaimBusy(RuntimeError):
     """组件被他人认领或处于 unknown;调用方不得继续调平台。"""
 
 
+@dataclass(frozen=True)
+class LocalFileOutcome:
+    """单个本地文件的上传结局（可选回报，不改变发送语义）。
+
+    status:
+      - sent: 平台上传 API 已接受
+      - rejected: 平台调用前的本地判定失败（白名单/不存在/超限）
+      - failed: 平台调用失败（异常）
+      - unsupported: 适配器没有本地上传能力
+      - cancelled: 台账认领失败/已终止，未尝试或未采纳
+    """
+
+    path: str
+    status: str
+    error: str | None = None
+
+
+def _report_file_outcome(
+    report: list[LocalFileOutcome] | None, raw: str, status: str, error: str | None = None,
+) -> None:
+    if report is not None:
+        report.append(LocalFileOutcome(path=str(raw), status=status, error=error))
+
+
 def _delivery_begin(delivery: DeliveryContext | None) -> tuple[str, list, str | None]:
     """认领组件;返回 (结论, 既有 msg_ids, 本次尝试令牌)。
 
@@ -516,6 +540,7 @@ async def send_local_files(
     adapter_name: str | None = None,
     delivery: DeliveryContext | None = None,
     component_prefix: str = "",
+    report: list[LocalFileOutcome] | None = None,
 ) -> int:
     """把白名单内的本地文件经协议原生上传 API 发出,返回成功数。
 
@@ -529,10 +554,16 @@ async def send_local_files(
     上传 API 异常记 unknown(不自动重传)。
     多段回复通过 component_prefix 区分各段从 0 开始的文件编号;
     不传时使用 file:<index>。
+
+    传入 ``report`` 时按入参顺序追加每个文件的结局（sent/rejected/failed/
+    unsupported/cancelled），供 MCP 工具如实回报；不改变发送语义。
     """
     if not file_paths:
         return 0
     if not platform_compat.capabilities(adapter_name).file_upload:
+        error = f"adapter {adapter_name or 'unknown'} does not support local file upload"
+        for raw in file_paths:
+            _report_file_outcome(report, raw, "unsupported", error)
         _settle_unsupported_files(
             delivery, file_paths, component_prefix=component_prefix
         )
@@ -542,7 +573,8 @@ async def send_local_files(
         )
         return 0
     if not platform_compat.native_route_matches(bot, adapter_name):
-        for idx, _ in enumerate(file_paths):
+        for idx, raw in enumerate(file_paths):
+            _report_file_outcome(report, raw, "failed", "file upload transport mismatch")
             if delivery is not None:
                 delivery.tracker.mark_component_failed(
                     run_id=delivery.run_id, component_id=f"file:{component_prefix}{idx}",
@@ -550,7 +582,7 @@ async def send_local_files(
                 )
         logger.warning("[OUTBOUND] 文件上传路由与目标平台不符")
         return 0
-    from .media_whitelist import validate_local_file
+    from .media_whitelist import resolve_local_file, validate_local_file
 
     max_bytes = load_media_config().local_file_max_mb * 1024 * 1024
     sent = 0
@@ -561,21 +593,27 @@ async def send_local_files(
         )
         path = validate_local_file(raw, max_bytes=max_bytes)
         if path is None:
+            # 拒绝时才再取一次原因：正常路径保持既有的单一判定点（也保住既有
+            # 测试对 validate_local_file 的替换面）。
+            _rejected, reason = resolve_local_file(raw, max_bytes=max_bytes)
+            _report_file_outcome(report, raw, "rejected", reason)
             if ctx is not None:
                 ctx.tracker.mark_component_failed(
                     run_id=ctx.run_id, component_id=ctx.component_id,
                     error="whitelist rejected or missing",
                 )
-            logger.warning(f"[OUTBOUND] 本地文件被白名单拒绝或不存在, 跳过: {raw[:120]}")
+            logger.warning(f"[OUTBOUND] 本地文件被白名单拒绝或不存在, 跳过: {raw[:120]} ({reason})")
             continue
         try:
             outcome, _existing, token = _delivery_begin(ctx)
             if outcome == "sent":
+                _report_file_outcome(report, raw, "sent")
                 sent += 1
                 continue
             if ctx is not None:
                 _delivery_raise_if_busy(outcome, ctx)
         except DeliveryClaimBusy as exc:
+            _report_file_outcome(report, raw, "cancelled", str(exc))
             assert ctx is not None  # 无交付上下文时不会产生认领拒绝。
             logger.info(
                 f"[OUTBOUND] 文件组件按台账取消上传 run={ctx.run_id} "
@@ -586,13 +624,16 @@ async def send_local_files(
             await qqtpc_api.upload_local_file(bot, adapter_name=adapter_name, target=target, path=path)
             # 文件上传没有 QQ 消息 id;以组件事实作为回执。
             _delivery_commit_ack(ctx, [], token)
+            _report_file_outcome(report, raw, "sent")
             sent += 1
             logger.debug(f"[OUTBOUND] 文件已上传 target={target} name={path.name} size={path.stat().st_size}")
         except DeliveryClaimBusy as exc:
+            _report_file_outcome(report, raw, "cancelled", str(exc))
             logger.info(f"[OUTBOUND] 文件回执未采纳: {exc}")
             break
         except Exception as exc:
             _delivery_mark_unknown(ctx, exc, token)
+            _report_file_outcome(report, raw, "failed", f"{type(exc).__name__}: {exc}"[:300])
             logger.warning(f"[OUTBOUND] 文件上传失败 {path.name}: {exc}")
     return sent
 

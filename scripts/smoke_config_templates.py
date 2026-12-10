@@ -5,7 +5,7 @@
 
 覆盖：
   1. 公开范本逐字节等于渲染输出，启动键都可被 Config 读取；
-  2. 67 目标键对账（19 env + 26 chat + 12 misc + 7 media + 3 user_lists，默认值一致）；
+  2. 68 目标键对账（19 env + 27 chat + 12 misc + 7 media + 3 user_lists，默认值一致）；
   3. 注释与空行（每个键上一行是注释，键间至少一个空行）；
   4. media 保留既有嵌套结构（mode/inline/fetch/sticker/forward_image_cap/exemptions）；
   5. user_lists 保留 private_allow（注释示例，不合并进 allow_users）并新增三键；
@@ -53,16 +53,16 @@ for filename, rendered in ct.TEMPLATES.items():
 # 2. 目标键对账
 # --------------------------------------------------------------------------- #
 
-check("目标键总数 67", len(ct.TARGET_KEYS) == 67, f"got {len(ct.TARGET_KEYS)}")
+check("目标键总数 68", len(ct.TARGET_KEYS) == 68, f"got {len(ct.TARGET_KEYS)}")
 by_file = Counter(v["file"] for v in ct.TARGET_KEYS.values())
 expect_files = {
     ".env": 19,
-    "chat_config.yaml": 26,
+    "chat_config.yaml": 27,
     "misc_config.yaml": 12,
     "media_config.yaml": 7,
     "user_lists.yaml": 3,
 }
-check("67 键按文件分布", dict(by_file) == expect_files, str(by_file))
+check("68 键按文件分布", dict(by_file) == expect_files, str(by_file))
 check(".env 规格 19 键", len(ct.ENV_SPEC) == 19, f"got {len(ct.ENV_SPEC)}")
 
 # 每份 YAML 模板可解析，且目标键默认值一致

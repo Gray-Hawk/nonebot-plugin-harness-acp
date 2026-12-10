@@ -73,6 +73,11 @@ from .tools.push_message import (
     PushMessageResult,
     push_message_impl,
 )
+from .tools.send_file import (
+    SendFileInput,
+    SendFileResult,
+    send_file_impl,
+)
 from .tools.recall_message import (
     RecallMessageInput,
     RecallMessageResult,
@@ -304,6 +309,54 @@ def build_mcp_app(
             f"ok={result.ok}"
             + (f" error={_clip(result.error)!r}" if result.error else "")
             + (f" skipped_imgs={len(result.skipped_images)}" if result.skipped_images else ""),
+        )
+        return result
+
+    @mcp.tool()
+    async def send_file(
+        adapter: str,
+        file_paths: list[str],
+        group_id: str | None = None,
+        user_id: str | None = None,
+    ) -> SendFileResult:
+        """Deliver local non-image files to a group or private chat via the platform's native file upload.
+
+        Use this when the user asks you to send a file you generated or found on this
+        host (zip / txt / md / json / pdf / exe, ...). It reuses the same native upload
+        channel as a `MEDIA:<absolute path>` tag in the reply text, but works both
+        in-turn and out-of-turn.
+
+        Boundaries — read before calling:
+          - Non-image files only. Images are image messages: put a `MEDIA:<absolute
+            path>` tag in your reply text instead (or pass http(s)/data: URLs to
+            push_message.image_urls). Image paths here are rejected, never uploaded.
+          - Every path must be absolute and inside the bridge's allowlisted roots (the
+            plugin scratch directory or media_config.yaml media_allow_dirs). A rejected
+            path reports the allowed roots; do not claim delivery without a success item.
+          - Give exactly one target: group_id (needs an active reactive session and a
+            known route) or user_id (private proactive allowlist). Same guards as
+            push_message.
+          - Each file is uploaded separately; `ok` is true only when every requested file
+            was accepted by the platform upload API. An upload has no chat message id, so
+            success means the upload API accepted it; a failure is reported per file.
+        """
+        inp = SendFileInput(
+            adapter=adapter,
+            group_id=group_id,
+            user_id=user_id,
+            file_paths=file_paths,
+        )
+        result = await send_file_impl(
+            inp,
+            active_sessions=active_sessions,
+            bot_registry=bot_registry,
+            scope=caller_scope_from_request(),
+        )
+        _log_tool_call(
+            "send_file",
+            f"adapter={adapter} group={group_id} user={user_id} files={len(file_paths)}",
+            f"ok={result.ok} sent={result.sent} failed={result.failed}"
+            + (f" error={_clip(result.error)!r}" if result.error else ""),
         )
         return result
 

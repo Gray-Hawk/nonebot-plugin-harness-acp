@@ -57,9 +57,10 @@ def standard(meta):
 
 
 class EditorContext:
-    def __init__(self, ctx):
+    def __init__(self, ctx, insertions):
         self.pending = {}
         self.lock = Lock()
+        self.insertions = insertions
         ctx.register_hook('pre_llm_call', self.consume)
         ctx.on_unload(self.pending.clear)
 
@@ -78,6 +79,12 @@ class EditorContext:
             self.pending.pop(aid, None)
 
     def consume(self, session_id, conversation_history, **kwargs):
+        # One hook, two duties: the durable insertion receipt for a standard ACP prompt,
+        # then this turn's request-scoped sidecar. A blocked insertion ends the turn before
+        # any inference request and never sends the sidecar.
+        blocked = self.insertions.consume(session_id=session_id, conversation_history=conversation_history, **kwargs)
+        if blocked is not None:
+            return blocked
         user = next((row for row in reversed(conversation_history) if row['role'] == 'user'), {})
         aid = user.get('platform_message_id')
         with self.lock:

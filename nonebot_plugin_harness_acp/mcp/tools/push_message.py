@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from nonebot import get_bot, logger
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ...core.decision_contract import parse_reply_to
 from ...core.inflight import make_inflight_key
+from ...core.media_whitelist import is_image_path
 from ...core.message_buffer import BufferedMessage
 from ...core.message_origin import MessageOrigin
 from ...core.outbound import (
@@ -85,21 +87,99 @@ def _partition_image_urls(urls: list[str]) -> tuple[list[str], list[str]]:
     return ok, skipped
 
 
-def _resolve_private_push(adapter: str, user_id: str):
+def _resolve_private_push(adapter: str, user_id: str, *, rate_limited: bool = True):
     """Apply the private target's rate limit and resolve its IM route."""
     # Delayed import: handlers depend on the MCP runtime singleton.
     from ...handlers import message_relay as _relay
 
-    denied = _relay._wake_rate_limited(adapter, "private", user_id)
-    if denied is not None:
-        logger.warning(f"[MCP push_message] 私聊直发被限频: {adapter}/{user_id}")
-        return denied
+    if rate_limited:
+        denied = _relay._wake_rate_limited(adapter, "private", user_id)
+        if denied is not None:
+            logger.warning(f"[MCP push_message] 私聊直发被限频: {adapter}/{user_id}")
+            return denied
     route = _relay._resolve_wake_route(adapter, "private", user_id)
     if isinstance(route, str):
         logger.warning(f"[MCP push_message] 私聊直发路由失败: {route}")
         return route
     bot, target = route
     return bot, target, str(getattr(bot, "self_id", "") or "")
+
+
+@dataclass(frozen=True)
+class ResolvedPushTarget:
+    """一次出站目标的解析结果，供 push_message 与 send_file 共用。"""
+
+    bot: Any
+    target: Any
+    bot_self_id: str
+    target_id: str
+    group_id: str
+    is_private: bool
+
+
+def resolve_push_target(
+    *,
+    adapter: str,
+    group_id: str | None,
+    user_id: str | None,
+    active_sessions,
+    bot_registry,
+    scope: CallerScope | None,
+    rate_limited: bool = True,
+) -> tuple[ResolvedPushTarget | None, str | None]:
+    """校验并解析出站目标（范围／活跃窗口／私聊白名单／路由）。
+
+    返回 ``(target, None)`` 或 ``(None, 给调用方看的错误)``。push_message 与
+    send_file 共用这一份判定；调用方只负责把错误包装成各自的 result 模型。
+    ``rate_limited`` 只控制私聊主动下行的令牌桶：push_message 保持限频，
+    send_file（当前会话内的文件交付）与回复通道一样不额外计费。
+    """
+    is_private = user_id is not None
+    target_id: str = user_id or group_id or ""
+    gid: str = "" if is_private else (group_id or "")
+
+    now_ms = int(time.time() * 1000)
+    try:
+        validate_push_context(
+            adapter=adapter,
+            group_id=group_id,
+            user_id=user_id,
+            active_sessions=active_sessions,
+            bot_registry=bot_registry,
+            now_ms=now_ms,
+            scope=scope,
+        )
+    except PushContextError as exc:
+        logger.warning(f"[MCP outbound] context invalid: {exc}")
+        return None, str(exc)
+
+    if is_private:
+        route = _resolve_private_push(adapter, target_id, rate_limited=rate_limited)
+        if isinstance(route, str):
+            return None, route
+        bot, target, bot_self_id = route
+    else:
+        # 防御:即使 validate 通过了,这里二次 get 之间存在理论 TOCTOU 窗口
+        # (registry 没 TTL,短期内不会自动 evict,但 python -O 下 assert 会被剥除,
+        # 走 if 而非 assert 保错误面收敛在各自 result 里)
+        entry = bot_registry.get(adapter, "group", gid)
+        if entry is None:
+            logger.warning(
+                f"[MCP outbound] registry entry disappeared after context check: {adapter}/{gid}"
+            )
+            return None, f"bot registry entry not found: ({adapter}, {gid})"
+        try:
+            bot = get_bot(entry.bot_self_id)
+        except (KeyError, ValueError) as exc:
+            logger.warning(f"[MCP outbound] bot offline self_id={entry.bot_self_id}: {exc}")
+            return None, f"bot offline: {entry.bot_self_id}"
+        target = entry.target
+        bot_self_id = entry.bot_self_id
+
+    return ResolvedPushTarget(
+        bot=bot, target=target, bot_self_id=bot_self_id,
+        target_id=target_id, group_id=gid, is_private=is_private,
+    ), None
 
 
 async def push_message_impl(
@@ -127,51 +207,24 @@ async def push_message_impl(
             note="push_message is only for out-of-turn proactive notices.",
         )
     # 互斥校验(schema model_validator + validate_push_context 双层保证)确保
-    # 私侧 user_id / 群侧 group_id 恰好一个非 None，这里收窄成 str。
-    target_id: str = inp.user_id or inp.group_id or ""
-    gid: str = "" if is_private else (inp.group_id or "")
-
+    # 私侧 user_id / 群侧 group_id 恰好一个非 None；目标解析与 send_file 共用。
+    resolved, resolve_error = resolve_push_target(
+        adapter=inp.adapter,
+        group_id=inp.group_id,
+        user_id=inp.user_id,
+        active_sessions=active_sessions,
+        bot_registry=bot_registry,
+        scope=scope,
+    )
+    if resolved is None:
+        return PushMessageResult(ok=False, error=resolve_error)
+    bot = resolved.bot
+    target = resolved.target
+    bot_self_id = resolved.bot_self_id
+    target_id = resolved.target_id
+    gid = resolved.group_id
+    # 私聊回写缓冲用发送前的时间快照；群侧在发送完成后另取 wall clock。
     now_ms = int(time.time() * 1000)
-    try:
-        validate_push_context(
-            adapter=inp.adapter,
-            group_id=inp.group_id,
-            user_id=inp.user_id,
-            active_sessions=active_sessions,
-            bot_registry=bot_registry,
-            now_ms=now_ms,
-            scope=scope,
-        )
-    except PushContextError as exc:
-        logger.warning(f"[MCP push_message] context invalid: {exc}")
-        return PushMessageResult(ok=False, error=str(exc))
-
-    if is_private:
-        route = _resolve_private_push(inp.adapter, target_id)
-        if isinstance(route, str):
-            return PushMessageResult(ok=False, error=route)
-        bot, target, bot_self_id = route
-    else:
-        # 防御:即使 validate 通过了,这里二次 get 之间存在理论 TOCTOU 窗口
-        # (registry 没 TTL,短期内不会自动 evict,但 python -O 下 assert 会被剥除,
-        # 走 if 而非 assert 保 push_message 整体错误面收敛在 PushMessageResult 里)
-        entry = bot_registry.get(inp.adapter, "group", gid)
-        if entry is None:
-            logger.warning(
-                f"[MCP push_message] registry entry disappeared after context check: {inp.adapter}/{gid}"
-            )
-            return PushMessageResult(
-                ok=False,
-                error=f"bot registry entry not found: ({inp.adapter}, {gid})",
-            )
-
-        try:
-            bot = get_bot(entry.bot_self_id)
-        except (KeyError, ValueError) as exc:
-            logger.warning(f"[MCP push_message] bot offline self_id={entry.bot_self_id}: {exc}")
-            return PushMessageResult(ok=False, error=f"bot offline: {entry.bot_self_id}")
-        target = entry.target
-        bot_self_id = entry.bot_self_id
 
     # 无法投递的引用要在这里就摘掉并如实回报:直接交给 outbound 只会被静默跳过,
     # 调用方拿到 ok=true 以为图发了,用户却什么也没看到 —— agent 通常会因此重发一遍,
@@ -189,6 +242,11 @@ async def push_message_impl(
             "whitelisted local images are inlined and shipped as real image messages. "
             "Do not retry this push with the same path."
         )
+        if any(not is_image_path(url) for url in skipped):
+            warning += (
+                " For a non-image file (zip/txt/md/…), call the send_file tool with absolute "
+                "paths inside the bridge's allowlisted roots instead."
+            )
     if not inp.text and not deliverable:
         return PushMessageResult(
             ok=False,

@@ -13,11 +13,12 @@ from nonebot_plugin_apscheduler import scheduler
 from .. import mcp as _mcp
 from ..core.acp.candidate import CandidateRefusal
 from ..core.acp.rpc import ACPError
-from ..core.chat_config import ChatConfig, load_chat_config
+from ..core.chat_config import ChatConfig, gemini_strict_mode, load_chat_config
 from ..core.acp_client import ACPClient, acp_client
 from ..core.inflight import make_inflight_key
 from ..core.prompt_builder import _current_time_str
 from ..core.session import SessionManager, session_manager
+from ..utils import strict_master_allowed
 
 SWEEP_SEC = 60
 FAIL_COOLDOWN_SEC = 300
@@ -180,6 +181,7 @@ class IdleActionScanner:
             now = self._now() if now is None else now
             self._fail_until = {key: until for key, until in self._fail_until.items() if until > now}
             cfg = self._config_loader()
+            strict = gemini_strict_mode()
             actions = []
             for spec in self.registered_actions():
                 try:
@@ -191,6 +193,10 @@ class IdleActionScanner:
                 return []
             done = []
             for internal, comp, key, last in self._manager.idle_snapshot():
+                # Gemini 严格模式：只处理显式主人私聊，其他群/私聊的
+                # clear/compress/keepalive 一律跳过。
+                if strict and not (comp[1] and strict_master_allowed(comp[0], comp[2])):
+                    continue
                 ctx = IdleActionContext(self._manager, cfg, internal, comp, key, last, now, self._client)
                 # Earlier actions in this sweep may have yielded to user turns.
                 if not ctx.is_current() or self._blocked(comp, inflight):

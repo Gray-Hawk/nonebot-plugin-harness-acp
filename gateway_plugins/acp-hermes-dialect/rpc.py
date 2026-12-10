@@ -3,7 +3,8 @@ import json
 import logging
 import math
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal, PersistenceError
+
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,12 @@ def native_error(exc):
     return RpcError(code, 'Hermes refused the operation', **data)
 
 
+def storage_error(exc):
+    """A storage failure is not a refusal: report it as Hermes's own taxonomy names it."""
+    cause = getattr(exc, 'cause', None) or 'unavailable'
+    return RpcError(-32000, 'Hermes storage is unavailable', reason='storage_unavailable', detail=cause)
+
+
 def reject_constant(value):
     raise ValueError(f'Not a JSON number: {value}')
 
@@ -52,8 +59,11 @@ async def one(frame, dispatch):
         reply = {'jsonrpc': '2.0', 'id': rpc_id, 'result': result}
     except RpcError as exc:
         reply = error(rpc_id, exc)
-    except RuntimeStoreError as exc:
+    except AuthorityRefusal as exc:
         reply = error(rpc_id, native_error(exc))
+    except PersistenceError as exc:
+        logger.warning('Hermes storage refused a dialect RPC: %s', exc)
+        reply = error(rpc_id, storage_error(exc))
     except Exception:
         logger.exception('Unexpected Hermes dialect RPC failure')
         reply = error(rpc_id, RpcError(-32603, 'Internal error'))

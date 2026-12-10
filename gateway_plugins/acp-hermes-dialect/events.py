@@ -4,7 +4,9 @@ import logging
 import sqlite3
 
 from gateway.session_results import admission_result
-from hermes_state_runtime import RuntimeStoreError, get_session_admission
+from persistence.core.errors import AuthorityRefusal, PersistenceError
+
+from . import store as persistence
 
 logger = logging.getLogger(__name__)
 PRINCIPAL = 'hermes-acp-dialect'
@@ -31,7 +33,10 @@ def event_payload(kind, payload, *, standard=False):
     if standard and kind == 'tool.complete' and 'result' in payload:
         result['result'] = payload['result']
     if kind == 'approval.request':
-        result['choices'] = [choice for choice in result.get('choices', []) if choice in ('once', 'deny')]
+        # The standard client gets the native scopes minus the permanent one: a session grant is
+        # offered (bounded by session_always), ``always`` never is.
+        result['choices'] = [choice for choice in result.get('choices', [])
+                             if choice in ('once', 'session', 'deny')]
     return result
 
 
@@ -45,7 +50,7 @@ def project(db, frames, *, preview, submit_control, standard=False):
         if kind == 'submit_control' and (not submit_control or type(native.get('execution_generation')) is not int):
             continue
         if aid not in rows:
-            rows[aid] = get_session_admission(db, admission_id=aid)
+            rows[aid] = persistence.admission(db, aid)
         row = rows[aid]
         if row is None or row['principal_id'] != PRINCIPAL or row['target_session_id'] != native['session_id']:
             continue
@@ -57,13 +62,13 @@ def project(db, frames, *, preview, submit_control, standard=False):
             # A batch can see a started row for an earlier delta, then a terminal
             # frame published after commit. Read the actual terminal row here.
             if row['status'] != 'terminal':
-                row = get_session_admission(db, admission_id=aid)
+                row = persistence.admission(db, aid)
                 if row is None:
                     continue
             settlement['durableOutcome'] = row['outcome']
             # Gateway's viewer frame is lossy. Recover only flags actually retained by
             # the native settlement for this admission; never infer them from its text.
-            result = (admission_result(db, aid) or {}).get('result', {})
+            result = (admission_result(db, aid, persistence=db) or {}).get('result', {})
             payload = {**{key: result[key] for key in ('partial', 'recoverable', 'error_retained',
                        'turn_exit_reason', 'failure_reason') if key in result and result[key] is not None}, **payload}
         yield {'jsonrpc': '2.0', 'method': '_hermes/event' if preview else 'hermes/event', 'params': {
@@ -110,7 +115,7 @@ class EventTransport:
                 self.db, frames, preview=self.preview, submit_control=self.submit_control,
                 standard=self.standard is not None,
             )))
-        except (OSError, sqlite3.Error, RuntimeStoreError):
+        except (OSError, sqlite3.Error, AuthorityRefusal, PersistenceError):
             logger.exception('Cannot project native Hermes dialect events')
             await self.fail(b'native event unavailable; reconnect and resume')
             return False

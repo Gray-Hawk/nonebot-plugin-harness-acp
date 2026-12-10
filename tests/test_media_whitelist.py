@@ -38,3 +38,28 @@ class MediaWhitelistTests(unittest.TestCase):
             with patch.object(media_whitelist, 'load_media_config', return_value=SimpleNamespace(media_allow_dirs=str(shared))):
                 self.assertEqual(media_whitelist.validate_local_file(str(file), max_bytes=10), file)
                 self.assertIsNone(media_whitelist.validate_local_file(str(link), max_bytes=10))
+
+    def test_resolve_reports_actionable_reason_and_allowed_roots(self):
+        """拒绝必须说清原因与白名单根：模型据此把文件放到可投递目录再重试。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scratch = root / 'bridge' / 'scratch'
+            scratch.mkdir(parents=True)
+            outside = root / 'outside.md'
+            outside.write_text('xy')
+            with patch.object(config.plugin_config, 'agent_custom_dir', str(scratch.parent)), \
+                 patch.object(media_whitelist, 'load_media_config', return_value=SimpleNamespace(media_allow_dirs='')):
+                self.assertEqual(
+                    media_whitelist.resolve_local_file(str(scratch / 'missing.md'), max_bytes=10),
+                    (None, 'file does not exist'),
+                )
+                path, reason = media_whitelist.resolve_local_file(str(outside), max_bytes=10)
+                self.assertIsNone(path)
+                self.assertIn('outside the allowlisted roots', reason)
+                self.assertIn(str(scratch), reason)
+                path, reason = media_whitelist.resolve_local_file(str(outside), max_bytes=1)
+                self.assertIsNone(path)
+                self.assertIn('1-byte limit', reason)
+                path, reason = media_whitelist.resolve_local_file('relative.md', max_bytes=10)
+                self.assertIsNone(path)
+                self.assertEqual(reason, 'path must be absolute')

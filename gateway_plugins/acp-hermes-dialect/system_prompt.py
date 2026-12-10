@@ -3,12 +3,14 @@ import re
 
 from agent.safe_worker_policy import safe_worker_enabled
 from gateway.session_authorities import active_authority
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from persistence.core.errors import AuthorityRefusal
 from hermes_cli.plugins_dispatch import (
-    MAX_SYSTEM_PROMPT_SECTION_CHARS, MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS,
+    MAX_SYSTEM_PROMPT_SECTION_CHARS, MAX_SYSTEM_PROMPT_SECTIONS,
+    MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS,
     PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START, format_system_prompt_section,
 )
 
+from . import store as persistence
 from .rpc import RpcError, invalid
 
 SESSION_ID = re.compile(r'acpd-[0-9a-f]{32}')
@@ -16,11 +18,17 @@ SECTION_ID = '0.acp-hermes-dialect'
 PROMPT_KEY = 'acp-hermes-dialect.systemPrompt.v1'
 MAX_CHARS = MAX_SYSTEM_PROMPT_SECTION_CHARS
 FIXED_LAYOUT = 'nb-runs-v1'
+SEGMENTED_LAYOUT = 'segments-v1'
 # Profile is not a client block. The client positions are a fixed contract,
 # not classifications inferred from the prompt text.
 PROFILE_ID = SECTION_ID + '.0-profile'
 CLIENT_IDS = (SECTION_ID + '.1-core', SECTION_ID + '.2-guidance')
 RESERVED = ('<!-- hermes-plugin-sections:', '<!-- hermes-plugin-section-chars:')
+SPLIT_BOUNDARIES = ('\n\n', '\n', '。', '！', '？', '；', '. ', '! ', '? ', '; ', '，', ', ', ' ')
+
+
+def segment_id(index):
+    return f'{SECTION_ID}.segment-{index:02d}'
 
 
 def parse_append(value, *, preview=False):
@@ -62,8 +70,6 @@ def parse_append(value, *, preview=False):
     if fixed:
         return tuple(texts)
     text = '\n\n'.join(texts)
-    if len(text) > MAX_CHARS:
-        raise invalid('system_prompt_too_large', field='systemPrompt.content')
     return text.strip()
 
 
@@ -81,6 +87,36 @@ def check_fixed(profile, texts):
         raise invalid('system_prompt_total_too_large', field='systemPrompt.content')
 
 
+def split_segments(text):
+    """Greedy 4000-character chunks, preferring readable boundaries in the latter half."""
+    segments = []
+    while len(text) > MAX_CHARS:
+        window = text[:MAX_CHARS]
+        cut = MAX_CHARS
+        for boundary in SPLIT_BOUNDARIES:
+            position = window.rfind(boundary, MAX_CHARS // 2)
+            if position >= 0:
+                cut = position + len(boundary)
+                break
+        segments.append(text[:cut])
+        text = text[cut:]
+    if text:
+        segments.append(text)
+    return segments
+
+
+def check_segments(segments):
+    if not segments or len(segments) > MAX_SYSTEM_PROMPT_SECTIONS:
+        raise invalid('system_prompt_total_too_large', field='systemPrompt.content')
+    sections = [(segment_id(index), text) for index, text in enumerate(segments)]
+    if any(len(text) > MAX_CHARS for _, text in sections):
+        raise invalid('system_prompt_too_large', field='systemPrompt.content')
+    rendered = '\n\n'.join(format_system_prompt_section(section_id, text)
+                           for section_id, text in sections)
+    if len(f'{PLUGIN_SECTIONS_START}\n{rendered}\n{PLUGIN_SECTIONS_END}') > MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS:
+        raise invalid('system_prompt_total_too_large', field='systemPrompt.content')
+
+
 class SystemPrompts:
     def __init__(self, ctx):
         self.adapter = None
@@ -88,6 +124,9 @@ class SystemPrompts:
         self.sections.extend(ctx.register_system_prompt_section(section_id, self.fixed_renderer(index),
                                                                max_chars=MAX_CHARS)
                              for index, section_id in enumerate((PROFILE_ID, *CLIENT_IDS)))
+        self.sections.extend(ctx.register_system_prompt_section(segment_id(index), self.segment_renderer(index),
+                                                               max_chars=MAX_CHARS)
+                             for index in range(MAX_SYSTEM_PROMPT_SECTIONS))
 
     @property
     def available(self):
@@ -100,10 +139,22 @@ class SystemPrompts:
         if authority is None:
             return {}
         sid = authority.logical_owner(info['session_id'])
-        return self.saved(authority.db, sid)
+        return self.saved(persistence.store(authority), sid)
 
     def render(self, info):
-        return self.record_for(info).get('section', '')
+        record = self.record_for(info)
+        if record.get('layout') == SEGMENTED_LAYOUT:
+            return ''
+        return record.get('section', '')
+
+    def segment_renderer(self, index):
+        def render(info):
+            record = self.record_for(info)
+            if record.get('layout') != SEGMENTED_LAYOUT:
+                return ''
+            segments = record['segments']
+            return segments[index] if index < len(segments) else ''
+        return render
 
     def fixed_renderer(self, index):
         def render(info):
@@ -115,9 +166,26 @@ class SystemPrompts:
 
     @staticmethod
     def saved(db, sid):
-        record = db.get_session_model_config_value(sid, PROMPT_KEY)
+        record = persistence.saved_prompt(db, sid, PROMPT_KEY)
         if record is None:
             return {'client': None, 'section': ''}
+        if isinstance(record, dict) and record.get('layout') == SEGMENTED_LAYOUT:
+            try:
+                client, section, segments = record['client'], record['section'], record['segments']
+                if (set(record) != {'layout', 'client', 'section', 'segments'}
+                        or not isinstance(client, str) or not client or client != client.strip()
+                        or not isinstance(section, str) or not section or section != section.strip()
+                        or not section.endswith(client) or '\x00' in section
+                        or any(marker in section for marker in RESERVED) or not isinstance(segments, list)
+                        or any(not isinstance(text, str) or not text for text in segments)):
+                    raise ValueError
+                section.encode('utf-8')
+                if ''.join(segments) != section or split_segments(section) != segments:
+                    raise ValueError
+                check_segments(segments)
+            except (ValueError, RpcError, UnicodeEncodeError):
+                raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt') from None
+            return record
         if isinstance(record, dict) and record.get('layout') == FIXED_LAYOUT:
             try:
                 profile, client = record.get('profile'), record.get('client')
@@ -131,17 +199,17 @@ class SystemPrompts:
                 ]})
                 check_fixed(profile, texts)
             except (ValueError, RpcError):
-                raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt') from None
+                raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt') from None
             return record
         if (not isinstance(record, dict) or not isinstance(record.get('client'), str)
                 or not isinstance(record.get('section'), str) or not record['section']
                 or not record['section'].endswith(record['client'])):
-            raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt')
+            raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt')
         return record
 
     def require_available(self):
         if not self.available:
-            raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt')
+            raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt')
 
     @staticmethod
     def compose(authority, text, *, editor=False):
@@ -150,33 +218,33 @@ class SystemPrompts:
         if isinstance(text, tuple):
             profile = (profile_prompt or '').strip()
             if '\x00' in profile or any(marker in profile for marker in RESERVED):
-                raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt')
+                raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt')
             try:
                 profile.encode('utf-8')
             except UnicodeEncodeError:
-                raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt') from None
+                raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt') from None
             check_fixed(profile, text)
             return {'layout': FIXED_LAYOUT, 'client': list(text), 'profile': profile}
         combined = '\n\n'.join(part for part in (profile_prompt, text) if part).strip()
-        if len(combined) > MAX_CHARS:
-            raise invalid('system_prompt_too_large', field='systemPrompt.content')
-        if any(marker in combined for marker in RESERVED):
-            raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt')
-        return {'client': text, 'section': combined}
+        if '\x00' in combined or any(marker in combined for marker in RESERVED):
+            raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt')
+        segments = split_segments(combined)
+        check_segments(segments)
+        return {'layout': SEGMENTED_LAYOUT, 'client': text, 'section': combined, 'segments': segments}
 
     def install(self, authority, ref, text, combined=None):
         self.require_available()
-        sid, db = ref.session_id, authority.db
+        sid, db = ref.session_id, persistence.store(authority)
         if self.saved(db, sid)['client'] == (list(text) if isinstance(text, tuple) else text):
             return
-        if list_session_admissions(db, session_id=sid):
-            raise RuntimeStoreError('system_prompt_busy', field='systemPrompt')
+        if persistence.admissions(db, sid):
+            raise AuthorityRefusal('system_prompt_busy', field='systemPrompt')
         if combined is None:
             combined = self.compose(authority, text)
         # No in-flight work: request a native rebuild before publishing the new append. If the
         # metadata write fails the existing instructions remain in force; the refresh is harmless.
         target = authority.physical_target(ref)
-        db.request_prompt_refresh(target)
-        db.patch_session_model_config(sid, {PROMPT_KEY: combined})
+        db.sessions.request_prompt_refresh(target)
+        db.sessions.patch_model_config(sid, {PROMPT_KEY: combined})
         if self.saved(db, sid) != combined:
-            raise RuntimeStoreError('system_prompt_unavailable', field='systemPrompt')
+            raise AuthorityRefusal('system_prompt_unavailable', field='systemPrompt')

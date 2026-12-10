@@ -102,6 +102,7 @@ nonebot_plugin_harness_acp/mcp/tools/list_active_sessions.py
 nonebot_plugin_harness_acp/mcp/tools/poke_user.py
 nonebot_plugin_harness_acp/mcp/tools/push_message.py
 nonebot_plugin_harness_acp/mcp/tools/recall_message.py
+nonebot_plugin_harness_acp/mcp/tools/send_file.py
 nonebot_plugin_harness_acp/mcp/tools/sticker_library.py
 nonebot_plugin_harness_acp/memory/__init__.py
 nonebot_plugin_harness_acp/memory/acp_sources.py

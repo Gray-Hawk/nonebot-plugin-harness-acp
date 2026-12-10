@@ -7,6 +7,7 @@ description: |
 
 tools:
   - push_message
+  - send_file
   - recall_message
   - poke_user
   - list_active_sessions
@@ -54,12 +55,39 @@ Send one message into a group (`group_id`) or a private chat (`user_id`, subject
   and the text is still sent. Do not retry the same path: to send a locally
   generated image, put a `MEDIA:<absolute path>` tag in your plain-text reply instead
   (see "Sending images" below).
+- `push_message` never carries local files. To deliver a local non-image file, call
+  `send_file` (see below); to deliver a local image, use the reply `MEDIA:` tag.
 - The (adapter, group_id) must currently be in an **active reactive session**. If not,
   returns `ok=false` with `error="no active reactive session"`. Do not retry — the user
   has not invited you in.
 - The (adapter, group_id) must be **known** (the bot has seen at least one message in that
   group since process start). A fresh nonebot restart causes `error="unknown target"` until
   members talk again.
+
+### `send_file(adapter, file_paths, group_id?, user_id?)`
+
+Upload local **non-image** files (zip / txt / md / json / pdf / exe, …) into a group or
+a private chat through the platform's native file upload. This is the explicit file
+delivery tool: it reuses the exact same upload channel as a `MEDIA:<absolute path>` tag
+in the reply text, so it works in-turn and out-of-turn, and it reports every file.
+
+- Exactly one target: `group_id` (needs an active reactive session and a known route) or
+  `user_id` (must be in the private proactive allowlist). Same target guards as
+  `push_message`; the private proactive rate limit does not apply to file delivery —
+  it uses the same in-conversation channel as a reply `MEDIA:` file tag.
+- Every path must be **absolute** and inside the bridge's allowlisted roots: the bridge's
+  own `<AGENT_PLUGIN_CUSTOM_DIR>/scratch` (or the localstore data directory's `scratch`)
+  plus `media_config.yaml`'s `media_allow_dirs`. A rejected path is returned with the
+  allowed roots in its `error` — copy the file into an allowed root and retry there.
+- Images (`.png .jpg .jpeg .gif .webp .bmp`) are **not** uploaded as files: they are
+  image messages. Put a `MEDIA:<absolute path>` tag in the reply text instead (or pass
+  http(s)/data: URLs to `push_message.image_urls`). `send_file` rejects image paths with
+  that hint.
+- The result is per file: `ok` is true only when **every** requested file was accepted by
+  the platform upload API; `sent` / `failed` count and `files[]` carry each `status`
+  (`sent` / `rejected` / `failed` / `unsupported` / `cancelled`) and `error`. Never claim
+  delivery for an item whose `ok` is false. An upload has no chat message id, so `sent`
+  means the upload API accepted it, not that the platform acked a message.
 
 ### `recall_message(adapter, message_id, group_id?, user_id?)`
 
@@ -344,7 +372,8 @@ message. Constraints:
   (or the localstore data directory’s `scratch`) and explicit `media_allow_dirs`.
 - A **non-image** local file (zip, txt, …) is delivered as a group/private file upload
   instead. The `MEDIA:` tag is removed from the text. A reply containing only an allowed
-  file tag uploads the file without sending a text message.
+  file tag uploads the file without sending a text message. Outside a reply turn, use the
+  `send_file` tool for the same upload channel and a per-file result.
 - A path that fails the whitelist check is not uploaded. Do not claim delivery without a receipt.
 - **Never hand-write a `data:` / base64 URL yourself**, and never put the `MEDIA:` tag
   outside the reply text — text that never reaches the reply body is dropped, not sent.
