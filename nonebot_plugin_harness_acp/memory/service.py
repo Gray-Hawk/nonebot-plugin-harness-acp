@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -58,6 +59,7 @@ __all__ = [
     "MemoryServiceConfig",
     "MemoryServiceError",
     "config_from_plugin_config",
+    "default_embedding_cache_dir",
     "default_memory_data_dir",
     "logical_scope",
     "memory_service",
@@ -113,6 +115,26 @@ def default_memory_data_dir() -> Path | None:
         return None
 
 
+def default_embedding_cache_dir() -> Path:
+    """本实例缓存目录下的 ``fastembed/``；无 localstore 时回退到当前用户 XDG 缓存目录。
+
+    嵌入模型缓存按运行账号隔离，避免多实例共用 ``/tmp`` 全局目录触发权限冲突。
+    """
+    try:
+        import nonebot_plugin_localstore as store  # noqa: PLC0415 - 运行期依赖
+
+        try:
+            root = store.get_plugin_cache_dir()
+        except Exception:
+            from ..config import PLUGIN_MODULE_NAME  # noqa: PLC0415
+
+            root = store.get_cache_dir(PLUGIN_MODULE_NAME)
+        return Path(root) / "fastembed"
+    except Exception:  # noqa: BLE001 - 没有 localstore 时按当前用户缓存目录隔离
+        base = Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser()
+        return base / "nonebot2" / "nonebot_plugin_harness_acp" / "fastembed"
+
+
 @dataclass(frozen=True)
 class MemoryServiceConfig:
     """启动期设置：功能开关与路径分离，路径本身绝不兼作开关。"""
@@ -120,6 +142,7 @@ class MemoryServiceConfig:
     enabled: bool = False
     data_dir: Path | None = None
     model_name: str = DEFAULT_MODEL_NAME
+    embedding_cache_dir: Path | None = None
     model_dim: int = 512
     embed_timeout: float = DEFAULT_TIMEOUT_SECONDS
     extract_model: str = ""
@@ -146,6 +169,11 @@ def config_from_plugin_config(plugin_config: Any) -> MemoryServiceConfig:
         model_name=str(
             getattr(plugin_config, "agent_memory_embedding_model", DEFAULT_MODEL_NAME)
             or DEFAULT_MODEL_NAME
+        ),
+        embedding_cache_dir=(
+            Path(str(plugin_config.agent_memory_embedding_cache_dir)).expanduser()
+            if str(getattr(plugin_config, "agent_memory_embedding_cache_dir", "") or "").strip()
+            else None
         ),
         extract_model=str(getattr(plugin_config, "agent_memory_extract_model", "") or ""),
         admin_enabled=True,
@@ -266,8 +294,15 @@ class MemoryService:
         if self._index is None:
             self._index = self._build_index(data_dir)
         if self._embedding is None:
+            cache_dir = Path(
+                self._config.embedding_cache_dir or default_embedding_cache_dir()
+            ).expanduser()
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("memory: embedding cache dir unavailable ({}): {}", cache_dir, exc)
             self._embedding = EmbeddingWorker(
-                FastEmbedBackend(self._config.model_name),
+                FastEmbedBackend(self._config.model_name, cache_dir=str(cache_dir)),
                 timeout_seconds=self._config.embed_timeout,
                 dim=self._config.model_dim,
             )

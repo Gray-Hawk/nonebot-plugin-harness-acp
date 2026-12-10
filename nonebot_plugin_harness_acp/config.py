@@ -46,6 +46,7 @@ class Config(BaseModel):
     agent_memory_enabled: bool = Field(False, alias="agent_memory_enabled")
     agent_memory_data_dir: str = Field("", alias="agent_memory_data_dir")
     agent_memory_embedding_model: str = Field("BAAI/bge-small-zh-v1.5", alias="agent_memory_embedding_model")
+    agent_memory_embedding_cache_dir: str = Field("", alias="agent_memory_embedding_cache_dir")
     agent_memory_extract_model: str = Field("", alias="agent_memory_extract_model")
 
     agent_mcp_enabled: bool = Field(default=False, alias="agent_mcp_enabled")

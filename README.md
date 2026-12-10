@@ -85,7 +85,7 @@ AGENT_ACP_ENV='{"HOME":"/path/to/agent-home"}'
 
 ## 长期记忆与 `agent-memory`
 
-长期记忆默认关闭，须同时安装 `[memory]` extra 并在 `.env` 设置 `AGENT_MEMORY_ENABLED=true`；只填 `AGENT_MEMORY_DATA_DIR` 仅指定目录，不会启用。
+长期记忆默认关闭，须同时安装 `[memory]` extra 并在 `.env` 设置 `AGENT_MEMORY_ENABLED=true`；只填 `AGENT_MEMORY_DATA_DIR` 或 `AGENT_MEMORY_EMBEDDING_CACHE_DIR` 仅指定目录，不会启用。嵌入模型缓存默认落在 `<localstore 插件缓存目录>/fastembed`（按运行账号隔离，避免不同账号共用 `/tmp` 全局缓存产生权限冲突），也可通过 `AGENT_MEMORY_EMBEDDING_CACHE_DIR` 显式覆盖。
 
 - **召回注入**：每轮现场召回；对端明确协商 `io.nonebot.harness-acp/turnContext` v1 时经 `_meta`，否则以独立标准文本块附加并可能进入用户转录。`AGENT_ACP_COMPAT_MODE=true` 可强制走文本，`AGENT_ACP_COMPAT_INCLUDE` 可选择附加类别。
 - **摘要回采与抽取**：优先使用已完成的标准 ACP v2 摘要；没有可用摘要时，从 NB 自己的已提交消息回采。抽取使用独立标准 ACP 会话，不继承聊天工具；事实统一保存到 NB MemoryService。

@@ -640,5 +640,73 @@ class BlankQueryGuardTests(ServiceCase):
         self.assertEqual(self.index.searches, [(SCOPE, 20, None)])
 
 
+class EmbeddingCacheDirTests(ServiceCase):
+    """嵌入模型缓存必须走可配置／隔离目录，绝不隐式掉回全局 /tmp/fastembed_cache。"""
+
+    async def test_explicit_embedding_cache_dir_is_passed_and_created(self) -> None:
+        cache_dir = self.root / "custom-fastembed-cache"
+        service = MemoryService(
+            MemoryServiceConfig(
+                enabled=True,
+                data_dir=self.root / "data-explicit",
+                model_name="BAAI/bge-small-zh-v1.5",
+                embedding_cache_dir=cache_dir,
+                model_dim=4,
+            ),
+            store=self.store,
+            index=self.index,
+            embedding=None,
+        )
+        await service.start()
+        self.addAsyncCleanup(service.stop)
+        self.assertTrue(cache_dir.is_dir())
+        self.assertIsNotNone(service._embedding)
+        backend = service._embedding._backend
+        self.assertEqual(backend.cache_dir, str(cache_dir))
+        self.assertFalse(backend.loaded)
+
+    async def test_default_embedding_cache_dir_used_when_unset(self) -> None:
+        from unittest.mock import patch
+        from nonebot_plugin_harness_acp.memory import service as service_mod
+
+        fallback = self.root / "default-fastembed"
+        with patch.object(service_mod, "default_embedding_cache_dir", return_value=fallback):
+            service = MemoryService(
+                MemoryServiceConfig(
+                    enabled=True,
+                    data_dir=self.root / "data-default",
+                    model_name="BAAI/bge-small-zh-v1.5",
+                    embedding_cache_dir=None,
+                    model_dim=4,
+                ),
+                store=self.store,
+                index=self.index,
+                embedding=None,
+            )
+            await service.start()
+            self.addAsyncCleanup(service.stop)
+        self.assertTrue(fallback.is_dir())
+        self.assertEqual(service._embedding._backend.cache_dir, str(fallback))
+
+    async def test_default_embedding_cache_dir_falls_back_to_xdg_without_localstore(self) -> None:
+        import os
+        import builtins
+        from unittest.mock import patch
+        from nonebot_plugin_harness_acp.memory.service import default_embedding_cache_dir
+
+        real_import = builtins.__import__
+
+        def block_localstore(name, *args, **kwargs):
+            if name == "nonebot_plugin_localstore":
+                raise ImportError("blocked for test")
+            return real_import(name, *args, **kwargs)
+
+        xdg_cache = self.root / "xdg-cache"
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg_cache)}, clear=False):
+            with patch.object(builtins, "__import__", side_effect=block_localstore):
+                resolved = default_embedding_cache_dir()
+        self.assertEqual(resolved, xdg_cache / "nonebot2" / "nonebot_plugin_harness_acp" / "fastembed")
+
+
 if __name__ == "__main__":
     unittest.main()

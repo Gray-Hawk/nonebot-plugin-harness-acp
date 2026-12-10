@@ -308,6 +308,12 @@ ENV_SPEC: list[tuple[str, Any, str, list[str]]] = [
         ],
     ),
     (
+        "AGENT_MEMORY_EMBEDDING_CACHE_DIR", "", "str",
+        [
+            "长期向量记忆嵌入模型的本地缓存目录；留空默认使用 localstore 插件缓存目录下的 fastembed（按运行账号隔离，避免共用 /tmp 缓存产生权限冲突）。重启生效。",
+        ],
+    ),
+    (
         "AGENT_MEMORY_EXTRACT_MODEL", "", "str",
         [
             "长期向量记忆后台事实抽取使用的模型标识；留空按默认配置执行。重启生效。",
