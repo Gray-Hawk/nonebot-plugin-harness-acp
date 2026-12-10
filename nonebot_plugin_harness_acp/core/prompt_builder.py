@@ -24,6 +24,7 @@ from . import user_lists
 from .acp_client import UserContent
 from .message_buffer import (
     BufferedMessage,
+    iter_message_media,
     media_kind_word,
     media_label,
     render_media_summary,
@@ -702,6 +703,65 @@ def render_current_rows(
         rows, is_private=is_private, name_resolver=name_resolver,
         self_id=self_id, adapter=adapter, quote_ctx=quote_ctx,
     ))
+
+
+@dataclass(frozen=True)
+class SteerRowPresentation:
+    """一行 steer 呈递：source_row 是身份来源，rendered_line 是实发整批的连续子串。"""
+
+    source_row: BufferedMessage
+    rendered_line: str
+
+
+@dataclass(frozen=True)
+class SteerPresentation:
+    """steer 发送与呈现去重共用的值对象。"""
+
+    rows: tuple[SteerRowPresentation, ...]
+    text: str
+
+
+def render_steer_batch(rows: Sequence[SteerRowPresentation]) -> str:
+    """steer 整批呈递文本：各行按统一聊天行文法以空行分隔拼接。"""
+    return "\n\n".join(item.rendered_line for item in rows)
+
+
+def render_steer_rows(
+    rows: Sequence[BufferedMessage], *, name_resolver=None,
+    self_id: str | None = None, adapter: str | None = None,
+    is_private: bool = False,
+) -> SteerPresentation:
+    """steer 唯一呈递入口：沿用统一聊天行文法（含 [m:id]／身份／[id=…]／紧凑媒体清单）。
+
+    任一行来源不合法（系统／混合／bot）或带媒体却缺少真实 m:id 时抛 ValueError，
+    由 relay 边界安全回落原排队路径。
+    """
+    if not rows:
+        raise ValueError("steer 行序列不得为空")
+    ctx = _identity_context(self_id, adapter)
+    items: list[SteerRowPresentation] = []
+    for row in rows:
+        if row.origin.author_kind is AuthorKind.MIXED:
+            raise ValueError("混合聚合消息必须先展开 fragments 再呈递")
+        if row.origin.author_kind is AuthorKind.BOT:
+            raise ValueError("bot 消息不得作为 steer 输入")
+        if row.origin.author_kind is AuthorKind.SYSTEM:
+            raise ValueError("系统来源行不得作为 steer 输入")
+        if iter_message_media(row) and row.id is None:
+            raise ValueError("带媒体行必须有真实 m:id 才能按号寻址")
+        with_speaker, show_identity, show_at = _row_marks(row, ctx, is_private=is_private)
+        rendered = _render_chat_line(
+            row,
+            content=row.content or "",
+            name_resolver=name_resolver,
+            identity_ctx=ctx,
+            with_speaker=with_speaker,
+            show_identity=show_identity,
+            show_at=show_at,
+        )
+        items.append(SteerRowPresentation(source_row=row, rendered_line=rendered))
+    frozen = tuple(items)
+    return SteerPresentation(rows=frozen, text=render_steer_batch(frozen))
 
 
 def _render_chat_region(

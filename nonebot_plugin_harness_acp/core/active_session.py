@@ -439,6 +439,20 @@ class ActiveSessionManager:
             self._persist(s)
         return out
 
+    def pinned_participant_ids(
+        self,
+        adapter: str,
+        group_id: str,
+        now_ms: int,
+        *,
+        max_age_ms: int,
+    ) -> set[str]:
+        """全部在钉锚的全体参与者 id 集合（steer 资格判定用）。"""
+        out: set[str] = set()
+        for rec in self.get_anchors(adapter, group_id, now_ms, max_age_ms=max_age_ms):
+            out.update(p.user_id for p in rec.participants)
+        return out
+
     def lease_count(self, adapter: str, group_id: str) -> int:
         """该群当前在跑的 turn 租约数(本部署补丁, key 级)。"""
         return self._leases.get(self._key(adapter, group_id), 0)

@@ -44,8 +44,6 @@ class InflightQueueTests(unittest.TestCase):
 
     def test_registry_does_not_expose_retired_recovery_methods(self):
         retired = (
-            'peek_followup', 'set_reply_batch_busy', 'reply_batch_busy',
-            'steer_pending', 'contains_pending', 'settle_pending', 'settle_followup',
             'add_followup', 'add_recovered_followup', 'merge_replay_fragments',
         )
         for name in retired:

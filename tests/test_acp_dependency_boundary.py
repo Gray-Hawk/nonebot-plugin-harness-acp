@@ -22,7 +22,7 @@ _RUNS_EXECUTION = {
 _RUNS_MODULES = {
     'run_tracker', 'run_resume', 'run_reclaim', 'run_delivery_monitor',
     'steer_reconcile', 'steer_presentation', 'reply_recovery',
-    'steer_seen', 'delivery_monitor', 'delivery_policy', 'companion_config',
+    'delivery_monitor', 'delivery_policy', 'companion_config',
     'companion_delivery', 'companion_runtime', 'run_delivery_ledger',
 }
 

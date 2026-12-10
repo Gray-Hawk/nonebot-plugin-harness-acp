@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import time
+from dataclasses import dataclass
 
 import nonebot_plugin_alconna as alconna
 from nonebot import get_bot, get_bots, logger
@@ -12,6 +14,8 @@ from nonebot.adapters import Bot
 from .. import mcp as _mcp  # lazy access to runtime singletons
 from ..adapter_norm import normalize_adapter_name
 from ..core import platform_compat, rate_bucket, user_lists
+from ..core.acp_client import acp_client
+from ..core.chat_config import load_chat_config
 from ..core.inflight import (
     PendingEntry,
     PendingRoute,
@@ -20,9 +24,21 @@ from ..core.inflight import (
 from ..core.message_origin import MessageOrigin, MessageSource
 from ..core.message_buffer import (
     BufferedMessage,
+    iter_message_media,
 )
 from ..core.bg_tasks import spawn_bg_task
-from ..core.session import session_domain
+from ..core.prompt_builder import (
+    SteerPresentation,
+    SteerRowPresentation,
+    render_steer_batch,
+    render_steer_rows,
+)
+from ..core.session import session_domain, session_manager
+from ..core.steer_seen import (
+    _steer_seen_filter,
+    _steer_seen_mark,
+    _steer_seen_reset_for_test,
+)
 from .message_turns import (
     _current_delivery_generation,
     _run_passive_turn,
@@ -34,6 +50,7 @@ from .message_ingress import (
 from .message_perception import (
     UNSPECIFIED_TRIGGER,
     _claim_event_db_id,
+    _peek_event_db_id,
     _platform_receipt_id,
 )
 from .message_feedback import (
@@ -248,6 +265,332 @@ async def _handle_passive_path(
             else:
                 _spawn_pending_refire(key, pending_entry, depth=1)
 
+
+def _steer_eligible_ids(
+    adapter_name: str, is_private: bool, user_id: str, group_id: str | None, now_ms: int,
+) -> set[str]:
+    """steer 资格集合：在跑 turn 触发者 ∪ 在钉锚全体参与者。私聊恒属本人。"""
+    ids: set[str] = set()
+    inflight = getattr(_mcp, "inflight", None)
+    key = make_inflight_key(adapter_name, is_private, user_id, group_id)
+    if inflight is not None:
+        live_uid = inflight.live_user_id(key)
+        if live_uid:
+            ids.add(live_uid)
+    if not is_private and group_id is not None and _mcp.active_sessions is not None:
+        ids.update(
+            _mcp.active_sessions.pinned_participant_ids(
+                adapter_name,
+                group_id,
+                now_ms,
+                max_age_ms=load_chat_config().anchor_max_age_sec * 1000,
+            )
+        )
+    return ids
+
+
+@dataclass(frozen=True)
+class SteerDirectResult:
+    """直注入口的结算：是否已注入 + 是否因发送批占用被挡住（需到期重试）。"""
+
+    ok: bool
+    blocked_by_batch: bool = False
+
+    def __bool__(self) -> bool:  # pragma: no cover - 平凡布尔语义
+        return self.ok
+
+
+@dataclass(frozen=True)
+class SteerInjection:
+    """一次 ACP steer 注入的结算事实。"""
+
+    ok: bool
+    accepted_m_ids: tuple[str, ...] = ()
+    sent_rows: tuple[BufferedMessage, ...] = ()
+    blocked_by_batch: bool = False
+
+
+def _stable_unique(urls: list[str]) -> list[str]:
+    """保序去重：防抖等合法路径会合并重复 URL，媒体校验投影到同一空间再比。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for url in urls:
+        if url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out
+
+
+def _is_subsequence(observed: list[str], aggregate: list[str]) -> bool:
+    """observed 是否为 aggregate 的子序列（同序、可缺不可多）。"""
+    it = iter(aggregate)
+    return all(any(url == item for item in it) for url in observed)
+
+
+def _steer_name_resolver(adapter_name: str):
+    """steer 行与普通／历史行共用同一身份表 resolver（正主名注释）。"""
+    from .message_turns import _speaker_name_resolver
+
+    return _speaker_name_resolver(adapter_name)
+
+
+def _render_steer_presentation_for_scope(
+    rows,
+    *,
+    adapter_name: str,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+    self_id: str | None = None,
+) -> SteerPresentation:
+    if self_id is None:
+        inflight = getattr(_mcp, "inflight", None)
+        if inflight is not None:
+            key = make_inflight_key(adapter_name, is_private, user_id, group_id)
+            self_id = inflight.live_bot_self_id(key)
+    if not isinstance(self_id, (str, int)) or str(self_id) == "":
+        norm_self_id = None
+    else:
+        norm_self_id = str(self_id)
+    return render_steer_rows(
+        rows,
+        name_resolver=_steer_name_resolver(adapter_name),
+        self_id=norm_self_id,
+        adapter=adapter_name,
+        is_private=is_private,
+    )
+
+
+async def _steer_text_into_live_run(
+    adapter_name: str,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+    *,
+    presentation: SteerPresentation,
+) -> SteerInjection:
+    """把 steer 整批注入本 scope 在跑的 ACP 轮；未命中或被拒一律安全回落排队。"""
+    inflight = getattr(_mcp, "inflight", None)
+    key = make_inflight_key(adapter_name, is_private, user_id, group_id)
+    if inflight is None or not inflight.is_inflight(key):
+        return SteerInjection(False)
+    if inflight.reply_batch_busy(key) is True:
+        return SteerInjection(False, blocked_by_batch=True)
+    text = render_steer_batch(presentation.rows)
+    if not text.strip():
+        return SteerInjection(False)
+    session_key = session_manager.get_session_key(adapter_name, is_private, user_id, group_id)
+    try:
+        ok = await acp_client.steer_acp(session_key, text)
+    except Exception:
+        logger.warning(
+            f"[ACP steer] steer_acp 异常，回落原排队路径 key={key}",
+            exc_info=True,
+        )
+        return SteerInjection(False)
+    if not ok:
+        return SteerInjection(False)
+    accepted_ids: list[str] = []
+    for item in presentation.rows:
+        if item.source_row.id is not None:
+            _steer_seen_mark(key, item.source_row.id)
+            accepted_ids.append(str(item.source_row.id))
+    logger.info(
+        f"[ACP steer] 直注在跑 turn (scope={'private' if is_private else 'group'}:"
+        f"{user_id if is_private else group_id} len={len(text)} rows={len(presentation.rows)})"
+    )
+    return SteerInjection(
+        True,
+        accepted_m_ids=tuple(accepted_ids),
+        sent_rows=tuple(item.source_row for item in presentation.rows),
+    )
+
+
+async def _maybe_steer_direct(
+    *,
+    target,
+    adapter_name: str,
+    user_id: str,
+    nickname: str | None,
+    group_id: str | None,
+    msg_text: str,
+    is_direct: bool,
+    now_ms: int,
+    origin: MessageOrigin,
+    event_msg_id: str | int | None = None,
+    image_urls: list[str] | None = None,
+    sticker_urls: list[str] | None = None,
+    rows=None,
+    bot_self_id: str | None = None,
+) -> SteerDirectResult:
+    """资格内 steer 直注。True=已注入，调用方不再 dispatch。"""
+    if not origin.allows_steer or not msg_text.strip():
+        return SteerDirectResult(False)
+    if not target.private:
+        if not is_direct:
+            return SteerDirectResult(False)
+        if user_id not in _steer_eligible_ids(adapter_name, False, user_id, group_id, now_ms):
+            return SteerDirectResult(False)
+    if rows is not None:
+        steer_rows = [r for r in rows if r is not None]
+    else:
+        fragment = BufferedMessage(
+            ts=now_ms,
+            adapter=adapter_name,
+            group_id=group_id,
+            user_id=user_id,
+            nickname=nickname or user_id,
+            content=msg_text,
+            origin=origin,
+            image_urls=list(image_urls or []),
+            sticker_urls=list(sticker_urls or []),
+            reply_to_ts=None,
+            is_bot=False,
+        )
+        fragment.id = _peek_event_db_id(adapter_name, event_msg_id)
+        steer_rows = [fragment]
+    if not steer_rows:
+        return SteerDirectResult(False)
+    observed_images = _stable_unique([
+        url
+        for row in steer_rows
+        for kind, url in iter_message_media(row)
+        if kind in ("image", "quote")
+    ])
+    observed_stickers = _stable_unique([
+        url
+        for row in steer_rows
+        for kind, url in iter_message_media(row)
+        if kind == "sticker"
+    ])
+    if not _is_subsequence(_stable_unique(list(image_urls or [])), observed_images):
+        return SteerDirectResult(False)
+    if not _is_subsequence(_stable_unique(list(sticker_urls or [])), observed_stickers):
+        return SteerDirectResult(False)
+    try:
+        presentation = _render_steer_presentation_for_scope(
+            steer_rows,
+            adapter_name=adapter_name,
+            is_private=target.private,
+            user_id=user_id,
+            group_id=group_id,
+            self_id=bot_self_id,
+        )
+    except ValueError:
+        return SteerDirectResult(False)
+    outcome = await _steer_text_into_live_run(
+        adapter_name, target.private, user_id, group_id, presentation=presentation,
+    )
+    return SteerDirectResult(outcome.ok, outcome.blocked_by_batch)
+
+
+async def _try_steer_followup(
+    key: tuple[str, str],
+    adapter_name: str,
+    user_id: str,
+    group_id: str | None,
+    *,
+    entry: PendingEntry | None = None,
+    is_private: bool = False,
+) -> bool:
+    """把槽里的跟帖／暂存条目 steer 注入在跑轮；成功摘除已呈现片段，失败原样留槽接力。"""
+    inflight = getattr(_mcp, "inflight", None)
+    if inflight is None:
+        return False
+    entry = entry if entry is not None else inflight.peek_followup(key)
+    if entry is None:
+        return False
+    if not entry.msg.origin.allows_steer:
+        return False
+    frozen = list(getattr(entry, "fragments", None) or []) or [entry.msg]
+    projected: list[BufferedMessage] = []
+    for row in frozen:
+        prow = copy.copy(row)
+        if prow.sticker_urls or "[表情包]" in (prow.content or ""):
+            prow.sticker_urls = []
+        kept = [
+            seg
+            for seg in (
+                seg.replace("[表情包]", "").strip()
+                for seg in (prow.content or "").split("\n")
+            )
+            if seg and not seg.endswith((":", "："))
+        ]
+        prow.content = "\n".join(kept)
+        projected.append(prow)
+    cleaned = [
+        prow
+        for prow in projected
+        if (prow.content or "").strip() or iter_message_media(prow)
+    ]
+    if not cleaned:
+        return False
+    try:
+        presentation = _render_steer_presentation_for_scope(
+            cleaned,
+            adapter_name=adapter_name,
+            is_private=is_private,
+            user_id=user_id,
+            group_id=group_id,
+        )
+    except ValueError:
+        return False
+    original_of = {id(prow): row for row, prow in zip(frozen, projected)}
+    presentation = SteerPresentation(
+        rows=tuple(
+            SteerRowPresentation(
+                source_row=original_of.get(id(item.source_row), item.source_row),
+                rendered_line=item.rendered_line,
+            )
+            for item in presentation.rows
+        ),
+        text=presentation.text,
+    )
+    outcome = await _steer_text_into_live_run(
+        adapter_name, is_private, user_id, group_id, presentation=presentation,
+    )
+    if not outcome.ok:
+        return False
+    sent_objects = {id(row) for row in outcome.sent_rows}
+    remaining = [row for row in entry.fragments if id(row) not in sent_objects]
+    entry.fragments = remaining
+    if not remaining:
+        if inflight.contains_pending(key, entry):
+            inflight.settle_pending(key, entry)
+    else:
+        logger.debug(
+            f"[ACP steer] steer 期间槽内并入新片段，保留未呈现部分接力 "
+            f"(group={group_id} kept={len(remaining)})"
+        )
+    return True
+
+
+async def _release_acp_batch_inputs(
+    key: tuple[str, str],
+    adapter_name: str,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+) -> None:
+    """只释放已排空发送批的暂存输入；失败／不具资格／无活跃轮原样留槽接力。"""
+    inflight = getattr(_mcp, "inflight", None)
+    if inflight is None or inflight.reply_batch_busy(key) is True:
+        return
+    for entry in inflight.steer_pending(key):
+        if inflight.reply_batch_busy(key) is True:
+            break
+        if not inflight.contains_pending(key, entry):
+            continue
+        if not is_private and entry is not inflight.peek_followup(key):
+            if entry.msg.user_id not in _steer_eligible_ids(
+                adapter_name, False, user_id, group_id, _now_ms(),
+            ):
+                continue
+        await _try_steer_followup(
+            key, adapter_name, user_id, group_id, entry=entry, is_private=is_private,
+        )
+
+
 async def _handle_reactive_path(
     *,
     bot: Bot,
@@ -381,6 +724,13 @@ async def _handle_reactive_path(
         route=PendingRoute(bot, target, "reactive"),
     )
     if inflight_result != "entered":
+        if (
+            inflight_result == "queued"
+            and not is_commission
+            and not ephemeral
+            and await _try_steer_followup(key, adapter_name, user_id, group_id)
+        ):
+            return
         logger.debug(f"[ACP] queued behind in-flight turn ({key}, {inflight_result})")
         return
 
@@ -485,6 +835,12 @@ async def _refire(
     from ..core.inflight import MAX_REFIRE_DEPTH
 
     assert _mcp.inflight is not None
+    raw_self_id = getattr(bot, "self_id", None)
+    _mcp.inflight.set_live_turn(
+        key,
+        user_id=trigger_msg.user_id,
+        bot_self_id=str(raw_self_id) if isinstance(raw_self_id, (str, int)) and str(raw_self_id) else None,
+    )
 
     # 表情包无需在此降级:队列不承载表情包——入队时点
     # 已在 inflight 层剥离成 [表情包] 文本占位(见 core/inflight.py

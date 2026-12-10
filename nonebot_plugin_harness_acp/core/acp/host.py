@@ -185,6 +185,9 @@ class ProductionHost:
     async def cancel_current(self, session_key):
         return await self.candidate.cancel_current(session_key)
 
+    async def steer(self, session_key, content):
+        return await self.candidate.steer(session_key, content)
+
     async def chat(self, *, tracker: DeliveryLedger | None, session_key, content, prompt_blocks,
                    scope, approval_callback, activity_callback, project_policy=False,
                    memory_block='', memory_ingest=False, native_command=None,
@@ -346,6 +349,7 @@ class ProductionHost:
                 and 'stream_units' in getattr(extension, 'capabilities', frozenset())
             )
             on_stream_unit = None
+            on_tool_boundary = None
             if can_stream:
                 interval_sec = getattr(stream_callback, 'interval_sec', None)
                 if interval_sec is None:
@@ -353,6 +357,7 @@ class ProductionHost:
                 stream_queue = StreamDeliveryQueue(
                     stream_callback, run_id, streamed_sink, interval_sec=interval_sec,
                 )
+                stream_batch = 0
 
                 def on_stream_unit(unit_decision: dict) -> None:
                     if not isinstance(unit_decision, dict) or not unit_decision.get('should_reply'):
@@ -366,8 +371,17 @@ class ProductionHost:
                     else:
                         decision['_control_bound'] = True
                     decision['reply_to'] = control_intent.control_value(decision, 'reply_to')
-                    if stream_queue is not None and stream_queue.put(decision):
+                    if stream_queue is not None and stream_queue.put(decision, batch=stream_batch):
                         request.before_control.append(decision)
+
+                def on_tool_boundary(event: dict) -> None:
+                    nonlocal stream_batch
+                    # 控制工具（submit_control）不切发送批，保持同批节奏与发送闸。
+                    if control_intent.is_control_tool_payload(event):
+                        return
+                    if stream_queue is not None:
+                        stream_queue.close_batch(stream_batch)
+                        stream_batch += 1
 
             try:
                 raw, images = await self.candidate.chat(
@@ -381,6 +395,7 @@ class ProductionHost:
                     **({'native_command': native_command} if native_command else {}),
                     **({'parent_session': parent_sid} if parent_sid else {}),
                     **({'on_unit': on_stream_unit} if on_stream_unit is not None else {}),
+                    **({'on_tool_boundary': on_tool_boundary} if on_tool_boundary is not None else {}),
                 )
             except (CandidateInterrupted, StaleGenerationError):
                 stream_cancelled = True

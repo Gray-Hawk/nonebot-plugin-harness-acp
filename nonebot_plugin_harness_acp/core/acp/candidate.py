@@ -94,6 +94,7 @@ class _Turn:
     # 宿主才能用 is 比较把工具起点与终点配成一对。
     terminal_view: _Foreground | None = None
     on_tool: Callable[[str, _Foreground, dict], None] | None = None
+    on_tool_boundary: Callable[[dict], None] | None = None
 
     @property
     def foreground_conflicts(self) -> bool:
@@ -469,6 +470,9 @@ class Candidate:
                 and ('toolCallId', tool_id) not in session.background_permission_ids):
             foreground = turn.foreground if not turn.terminal_rpc else self._terminal_foreground(sid, turn)
             turn.on_tool(sid, foreground, event)
+        if (kind == 'tool_call' and turn is not None and turn.on_tool_boundary is not None
+                and not turn.done.is_set() and not turn.foreground_conflicts):
+            turn.on_tool_boundary(event)
         if turn is not None and turn.terminal_rpc:
             if not turn.done.is_set() and turn.activity is not None:
                 turn.activity()
@@ -689,7 +693,7 @@ class Candidate:
                    idempotency_key: str, approval_callback=None, activity_callback=None,
                    on_completed=None, recover_compactions=False, native_command=None,
                    issue_mcp=None, on_tool=None, turn_context=None, parent_session=None,
-                   on_unit=None) -> tuple[str, list[str]]:
+                   on_unit=None, on_tool_boundary=None) -> tuple[str, list[str]]:
         if not session_key:
             raise CandidateRefusal('候选 ACP 需要现有 NB 会话标识')
         try:
@@ -710,7 +714,7 @@ class Candidate:
                 return await self._chat(session_key, blocks, system_prompt, idempotency_key,
                                         approval_callback, activity_callback,
                                         on_completed, lifetime, recover_compactions, native_command, issue_mcp, on_tool,
-                                        turn_context, parent_session, on_unit)
+                                        turn_context, parent_session, on_unit, on_tool_boundary)
             except PromptNotSubmitted as exc:
                 raise CandidateRefusal(str(exc)) from None
             finally:
@@ -718,7 +722,8 @@ class Candidate:
 
     async def _chat(self, session_key: str, blocks: list[dict], system_prompt: str, idempotency_key: str,
                     approval_callback, activity_callback, on_completed, lifetime: _ChatLifetime, recover_compactions,
-                    native_command, issue_mcp, on_tool, turn_context, parent_session, on_unit=None) -> tuple[str, list[str]]:
+                    native_command, issue_mcp, on_tool, turn_context, parent_session, on_unit=None,
+                    on_tool_boundary=None) -> tuple[str, list[str]]:
         # A slash request only addresses the live attachment. Never connect, resume,
         # or inject policies around the command text; an unadvertised prompt can chat.
         if parent_session is not None:
@@ -815,7 +820,8 @@ class Candidate:
             raise CandidateInterrupted('ACP session retired by Clear')
         if client.sessions[sid].state != 'idle':
             raise CandidateRefusal('候选 ACP 会话尚未空闲，未提交消息')
-        turn = _Turn(approval_callback, activity_callback, on_tool=on_tool)
+        turn = _Turn(approval_callback, activity_callback, on_tool=on_tool,
+                     on_tool_boundary=on_tool_boundary)
         self._turns[sid] = turn
         if complete := getattr(client, 'prompt_to_completion', None):
             turn.terminal_rpc = True

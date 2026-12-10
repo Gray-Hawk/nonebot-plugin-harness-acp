@@ -72,6 +72,7 @@ nonebot_plugin_harness_acp/core/response_media.py
 nonebot_plugin_harness_acp/core/routing.py
 nonebot_plugin_harness_acp/core/running_tasks.py
 nonebot_plugin_harness_acp/core/session.py
+nonebot_plugin_harness_acp/core/steer_seen.py
 nonebot_plugin_harness_acp/core/sticker_library.py
 nonebot_plugin_harness_acp/core/storage/__init__.py
 nonebot_plugin_harness_acp/core/storage/file_cache.py

@@ -36,6 +36,7 @@ from ..core.image_inline import (
 )
 from ..core.media_config import load_media_config
 from ..core.delivery_ledger import make_scope_key
+from ..core.inflight import make_inflight_key
 from ..core import delivery_plan
 from ..core.delivery_plan import TerminalPlanError
 from ..core.message_buffer import (
@@ -63,6 +64,7 @@ from ..core.prompt_builder import (
     build_reactive_user_content,
     split_unpushed_messages,
 )
+from ..core.steer_seen import _steer_seen_filter
 
 from ..core.session import session_domain, session_manager
 from .message_media import (
@@ -514,6 +516,7 @@ def _build_stream_deliverer(
 
     state: dict = {"sent_any": False, "outcomes": {}, "last_sent_at": None}
     prepared: dict[int, tuple[int, object]] = {}
+    key = make_inflight_key(adapter_name, is_private, user_id, group_id)
 
     def delivery_is_current() -> bool:
         return delivery_generation == _current_delivery_generation(
@@ -528,6 +531,19 @@ def _build_stream_deliverer(
             prepared[id(decision)] = delivery_plan.append_stream_unit(
                 tracker=_mcp.delivery_ledger, run_id=run_id, unit=pairs[0][1],
             )
+
+    def set_busy(busy: bool) -> None:
+        inflight = getattr(_mcp, "inflight", None)
+        if inflight is not None:
+            inflight.set_reply_batch_busy(key, busy)
+
+    async def on_drained() -> None:
+        from .message_relay import _release_acp_batch_inputs
+
+        try:
+            await _release_acp_batch_inputs(key, adapter_name, is_private, user_id, group_id)
+        except Exception:
+            logger.warning("[ACP] 发送批后 steer 释放失败，输入留在原接力槽", exc_info=True)
 
     async def deliver(decision: dict, run_id: str) -> None:
         if not delivery_is_current():
@@ -630,6 +646,8 @@ def _build_stream_deliverer(
         )
 
     setattr(deliver, "prepare", prepare)
+    setattr(deliver, "set_busy", set_busy)
+    setattr(deliver, "on_drained", on_drained)
     return deliver, state
 
 
@@ -746,6 +764,7 @@ async def _run_passive_turn(
         )
 
     recent = _filter_current_rows(recent, current_rows)
+    recent = _steer_seen_filter(make_inflight_key(adapter_name, is_private, user_id, group_id), recent)
 
     # 本部署补丁:计算记忆根路径,用于路由提示动态跟随配置
     _custom_dir = resolve_custom_dir()
@@ -1141,6 +1160,7 @@ async def _run_reactive_turn(
     watermark = session_manager.get_push_watermark(adapter_name, user_id, group_id)
     recent, new_watermark = split_unpushed_messages(recent_full, watermark)
     recent = _filter_current_rows(recent, current_rows)
+    recent = _steer_seen_filter(make_inflight_key(adapter_name, False, user_id, group_id), recent)
 
     # 平台账号名 + self_id 一起进 prompt:模型判归属只能靠这两样把消息里回填的
     # 裸 `@<id>` 和 [bot] 历史行绑回自己。取值走进程内缓存,首轮一次 RPC。

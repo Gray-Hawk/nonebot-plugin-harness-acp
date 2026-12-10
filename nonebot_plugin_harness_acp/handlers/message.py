@@ -55,7 +55,7 @@ from ..core.message_origin import MessageOrigin
 from ..core.session import session_manager
 
 from .message_turns import _dispatch_chat
-from .message_relay import route_synthesized_input
+from .message_relay import _maybe_steer_direct, route_synthesized_input
 
 
 receive_message = on_message(rule=Rule(_ignore_rule), priority=98, block=True)
@@ -71,7 +71,7 @@ class _DebounceState:
     (文本换行拼、媒体追加),跨人碎片才“替换”载荷。
     群聊首轮固定窗,其他真人提前到期;私聊仍按原规则顺延。"""
 
-    __slots__ = ("first_mono", "deadline_mono", "payload", "merged", "first_human_id")
+    __slots__ = ("first_mono", "deadline_mono", "payload", "merged", "first_human_id", "retry_steer")
 
     def __init__(self, first_mono: float, deadline_mono: float, payload: dict):
         self.first_mono = first_mono          # 首条消息到达时刻(monotonic),硬上限基准
@@ -79,6 +79,7 @@ class _DebounceState:
         self.payload = payload                # 最新触发的 dispatch 载荷(kwargs)
         self.merged = 0                       # 被合并掉的碎片条数(观测用)
         self.first_human_id: str | None = None  # 不随 bot 替换触发载荷而丢失真人归属
+        self.retry_steer = False              # 入口直注被发送批挡住时到期再试一次
 
 
 _debounce_states: dict[tuple[str, str], _DebounceState] = {}
@@ -551,6 +552,47 @@ async def handle_message(bot: Bot, event: Event, matcher: Matcher):
     ) and not in_active_window
 
 
+    # --- 运行中 steer 前移到防抖之前 ---
+    # 有真实在跑轮且资格内的消息在防抖等待之前直接尝试 steer，未命中（无在跑轮、
+    # 无资格或适配器不支持 steer）或异常一律回落原防抖与排队，零丢失。
+    # 唯一重试条件：失败原因是发送批占用（blocked_by_batch）时，防抖到期真实
+    # dispatch 前再试一次。
+    steer_blocked_by_batch = False
+    if not ephemeral:
+        try:
+            steered = await _maybe_steer_direct(
+                target=target,
+                adapter_name=adapter_name,
+                user_id=user_id,
+                nickname=nickname,
+                group_id=group_id,
+                msg_text=msg_text,
+                is_direct=is_direct,
+                now_ms=now,
+                origin=MessageOrigin.human(),
+                event_msg_id=event_platform_id,
+                image_urls=image_urls,
+                sticker_urls=sticker_urls,
+                rows=[fragment],
+                bot_self_id=str(bot.self_id),
+            )
+        except Exception:
+            logger.warning(
+                f"[ACP steer] 防抖前直注异常，回落原防抖 "
+                f"(scope={'private' if target.private else 'group'}:"
+                f"{user_id if target.private else group_id})",
+                exc_info=True,
+            )
+            steered = False
+        if steered:
+            logger.info(
+                f"[ACP steer] 防抖前直注在跑轮，本消息不再走防抖 "
+                f"(scope={'private' if target.private else 'group'}:"
+                f"{user_id if target.private else group_id})"
+            )
+            return
+        steer_blocked_by_batch = bool(getattr(steered, "blocked_by_batch", False))
+
     # 0 关闭群/私聊普通防抖；已知 bot 专用延迟仍可独立开窗。
     if debounce_sec > 0:
         debounce_key = make_inflight_key(adapter_name, target.private, user_id, group_id)
@@ -597,6 +639,8 @@ async def handle_message(bot: Bot, event: Event, matcher: Matcher):
             fire_on_cross_human=bool(group_id),
             trigger_sender_is_bot=sender_is_bot,
         )
+        if steer_blocked_by_batch:
+            st.retry_steer = True
         if not is_new:
             logger.debug(
                 f"[ACP debounce] merged fragment (key={debounce_key} user={user_id} "
@@ -619,6 +663,37 @@ async def handle_message(bot: Bot, event: Event, matcher: Matcher):
             # 生产实证三连丢)。提前 pop 后,turn 期间的新消息开新防抖窗正常发车,
             # inflight 占线则进 pending 走现成 refire 接力。
             _debounce_states.pop(debounce_key, None)
+            if st.retry_steer:
+                payload = st.payload
+                try:
+                    retried = await _maybe_steer_direct(
+                        target=payload["target"],
+                        adapter_name=payload["adapter_name"],
+                        user_id=payload["user_id"],
+                        nickname=payload["nickname"],
+                        group_id=payload["group_id"],
+                        msg_text=payload["msg_text"],
+                        is_direct=payload["is_direct"],
+                        now_ms=payload["now_ms"],
+                        origin=MessageOrigin.human(),
+                        image_urls=payload["image_urls"],
+                        sticker_urls=payload["sticker_urls"],
+                        rows=payload.get("fragments"),
+                        bot_self_id=str(payload["bot"].self_id),
+                    )
+                except Exception:
+                    logger.warning(
+                        f"[ACP steer] 防抖到期重试直注异常，回落原 dispatch "
+                        f"(key={debounce_key})",
+                        exc_info=True,
+                    )
+                    retried = False
+                if retried:
+                    logger.info(
+                        f"[ACP steer] 防抖到期补上被发送批挡住的直注，本消息不再 dispatch "
+                        f"(key={debounce_key})"
+                    )
+                    return
             await _dispatch_chat(**st.payload)
         finally:
             _debounce_states.pop(debounce_key, None)  # 睡眠期异常兜底;正常路径已 pop,no-op

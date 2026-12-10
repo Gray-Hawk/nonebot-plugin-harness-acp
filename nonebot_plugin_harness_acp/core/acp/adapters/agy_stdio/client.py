@@ -658,6 +658,8 @@ class AgyStdioClient:
             self._text_errors[turn.sid] = reason
             logger.error(f"[ACP agy] 工具边界正文单位不合法 reason={reason}")
             return
+        if units and turn.text and not turn.text[-1].endswith("\n"):
+            turn.text.append("\n")
         self._emit_units(turn, units)
 
     def _boundary_turn(self, sid: str, live_sid: str) -> "AgyTurn | None":
@@ -742,7 +744,15 @@ class AgyStdioClient:
                     self._pending.pop(turn.request_id, None)
                 if not turn.future.done():
                     turn.future.cancel()
-        full = "".join(part for turn in turns for part in turn.text)
+        parts: list[str] = []
+        for turn in turns:
+            chunk = "".join(turn.text)
+            if not chunk:
+                continue
+            if parts and not parts[-1].endswith("\n") and not chunk.startswith("\n"):
+                parts.append("\n")
+            parts.append(chunk)
+        full = "".join(parts)
         if not emit or not turns:
             return full
         for turn in turns:

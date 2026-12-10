@@ -157,9 +157,11 @@ class StreamDeliveryQueue:
     """单轮流式正文串行发送队列。
 
     - ``put`` 同步调用 ``callback.prepare`` 绑定控制与增量落账，再唤醒异步 worker 逐份发送；
-    - 相邻可见份按 ``interval_sec`` 节流；
+    - 同一连续发送批内的相邻可见份按 ``interval_sec`` 节流；工作工具边界只切批号，不阻塞整轮；
+    - 可见份入队时经 ``callback.set_busy(True)`` 合上发送闸，当前批封口且排空后解锁并触发
+      ``callback.on_drained()`` 释放发送批期间暂存的 steer 输入；
     - 单份发送异常记 ``_live_delivery_failed`` 并继续处理后续份，不崩读帧循环；
-    - ``finish`` 在正常收尾时等待在途队列排空，取消时中止等待。
+    - ``finish`` 在正常收尾时封口末批并等待队列与释放任务排空，取消时中止等待并重置发送闸。
     """
 
     def __init__(
@@ -178,13 +180,28 @@ class StreamDeliveryQueue:
         self.interval_sec = max(0.0, float(interval_sec or 0.0))
         self._clock = clock
         self._sleep = sleep
-        self.pending: deque[dict] = deque()
+        self.pending: deque[tuple[dict, int]] = deque()
         self.observed: list[dict] = []
         self.task: asyncio.Task | None = None
+        self.release_task: asyncio.Task | None = None
+        self.last_batch: int | None = None
         self.last_at: float | None = None
+        self.latest_batch: int = -1
+        self.closed_through: int = -1
+        self.busy: bool = False
         self.disabled = False
 
-    def put(self, decision: dict) -> bool:
+    def _busy(self, value: bool) -> None:
+        self.busy = value
+        hook = getattr(self.callback, "set_busy", None)
+        if callable(hook):
+            hook(value)
+
+    def _wake(self) -> None:
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self._drain())
+
+    def put(self, decision: dict, batch: int = 0) -> bool:
         if self.callback is None or self.disabled:
             return False
         prepare = getattr(self.callback, "prepare", None)
@@ -197,39 +214,69 @@ class StreamDeliveryQueue:
                 logger.warning(f"[ACP] 流式增量落账失败，本轮回退终态交付 run_id={self.run_id}", exc_info=True)
                 return False
         self.observed.append(decision)
-        self.pending.append(decision)
-        if self.task is None or self.task.done():
-            self.task = asyncio.create_task(self._drain())
+        self.pending.append((decision, batch))
+        self.latest_batch = batch
+        if str(decision.get("body") or "").strip():
+            self._busy(True)
+        self._wake()
         return True
 
-    async def _drain(self) -> None:
-        while self.pending:
-            decision = self.pending.popleft()
-            visible = bool(str(decision.get("body") or "").strip())
-            if visible and self.interval_sec > 0 and self.last_at is not None:
-                delay = self.interval_sec - (self._clock() - self.last_at)
-                if delay > 0:
-                    await self._sleep(delay)
+    def close_batch(self, batch: int) -> None:
+        self.closed_through = max(self.closed_through, batch)
+        if self.busy:
+            self._wake()
+
+    async def _release(self, previous=None) -> None:
+        if previous is not None:
+            await previous
+        hook = getattr(self.callback, "on_drained", None)
+        if callable(hook):
             try:
-                await self.callback(decision, self.run_id)
+                await hook()
             except Exception:
-                decision["_live_delivery_failed"] = True
-                logger.exception(f"[ACP] 即时流式决策处理失败 run_id={self.run_id}")
-            if self.sink is not None:
-                self.sink.append(decision)
-            if visible:
-                self.last_at = self._clock()
+                logger.exception("[ACP] 发送批后输入释放失败，保留原接力槽")
+
+    async def _drain(self) -> None:
+        try:
+            while self.pending:
+                decision, batch = self.pending.popleft()
+                visible = bool(str(decision.get("body") or "").strip())
+                if visible and self.interval_sec > 0 and self.last_batch == batch and self.last_at is not None:
+                    delay = self.interval_sec - (self._clock() - self.last_at)
+                    if delay > 0:
+                        await self._sleep(delay)
+                try:
+                    await self.callback(decision, self.run_id)
+                except Exception:
+                    decision["_live_delivery_failed"] = True
+                    logger.exception(f"[ACP] 即时流式决策处理失败 run_id={self.run_id}")
+                if self.sink is not None:
+                    self.sink.append(decision)
+                if visible:
+                    self.last_batch, self.last_at = batch, self._clock()
+            # 单个 chunk 暂时读空不是批结束：以工作工具／终态边界封批，防碎片间提前 steer。
+            if self.busy and self.closed_through >= self.latest_batch:
+                self._busy(False)
+                self.release_task = asyncio.create_task(self._release(self.release_task))
+        except BaseException:
+            self._busy(False)
+            raise
 
     async def finish(self, *, cancelled: bool = False) -> None:
         current = asyncio.current_task()
         if cancelled or (current is not None and current.cancelling()):
-            if self.task is not None:
-                self.task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self.task
+            for task in (self.task, self.release_task):
+                if task is not None:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+            self._busy(False)
         else:
+            self.close_batch(self.latest_batch)
             if self.task is not None:
                 await self.task
+            if self.release_task is not None:
+                await self.release_task
 
 
 def settle_expected(*, tracker, run_id, expected_state, reason=None):

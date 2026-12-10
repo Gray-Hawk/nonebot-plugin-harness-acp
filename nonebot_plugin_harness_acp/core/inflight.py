@@ -127,6 +127,9 @@ def _merge_fragments(
 class InflightSlot:
     started_at: int
     delivery_generation: int | None = None
+    reply_batch_busy: bool = False
+    live_user_id: str | None = None
+    live_bot_self_id: str | None = None
     # 非委托旁观触发:只留最新一条,turn 结束后补一次跟进即可。
     followup: PendingEntry | None = None
     # 委托触发:按到达顺序 FIFO;同一委托人重复触发合并进已排队条目。
@@ -216,6 +219,94 @@ class InflightRegistry:
     def __init__(self) -> None:
         self._slots: dict[tuple[str, str], InflightSlot] = {}
 
+    def peek_followup(self, key: tuple[str, str]) -> PendingEntry | None:
+        """非破坏性读 followup 槽条目（无则 None），steer 注入期间条目留在槽里防丢。"""
+        slot = self._slots.get(key)
+        return slot.followup if slot is not None else None
+
+    def set_reply_batch_busy(self, key: tuple[str, str], busy: bool) -> None:
+        """复用执行槽挡住当前发送批期间的 steer；不另建输入队列。"""
+        slot = self._slots.get(key)
+        if slot is not None:
+            slot.reply_batch_busy = busy
+
+    def reply_batch_busy(self, key: tuple[str, str]) -> bool:
+        slot = self._slots.get(key)
+        return slot is not None and slot.reply_batch_busy
+
+    def live_user_id(self, key: tuple[str, str]) -> str | None:
+        slot = self._slots.get(key)
+        return slot.live_user_id if slot is not None else None
+
+    def live_bot_self_id(self, key: tuple[str, str]) -> str | None:
+        slot = self._slots.get(key)
+        return slot.live_bot_self_id if slot is not None else None
+
+    def set_live_turn(
+        self,
+        key: tuple[str, str],
+        *,
+        user_id: str | None = None,
+        bot_self_id: str | None = None,
+    ) -> None:
+        slot = self._slots.get(key)
+        if slot is None:
+            return
+        if user_id is not None:
+            slot.live_user_id = user_id
+        if bot_self_id is not None:
+            slot.live_bot_self_id = bot_self_id
+
+    def steer_pending(self, key: tuple[str, str]) -> list[PendingEntry]:
+        """当前槽快照；排空发送批时按委托 FIFO → followup 顺序尝试释放。"""
+        slot = self._slots.get(key)
+        if slot is None:
+            return []
+        return [*slot.commissions, *([slot.followup] if slot.followup is not None else [])]
+
+    def contains_pending(self, key: tuple[str, str], entry: PendingEntry) -> bool:
+        return any(item is entry for item in self.steer_pending(key))
+
+    def settle_pending(self, key: tuple[str, str], entry: PendingEntry) -> None:
+        """按对象身份结算已呈递条目，绝不碰后来并入的行或别的条目。"""
+        slot = self._slots.get(key)
+        if slot is not None:
+            slot.commissions = deque(item for item in slot.commissions if item is not entry)
+            self.settle_followup(key, entry)
+
+    def settle_followup(self, key: tuple[str, str], entry: PendingEntry) -> None:
+        """steer 注入成功后结算：仅当槽里是同一个条目（identity）才摘除。"""
+        slot = self._slots.get(key)
+        if slot is not None and slot.followup is entry:
+            slot.followup = None
+
+    @staticmethod
+    def _merge_into_followup(
+        slot: InflightSlot,
+        entry: PendingEntry,
+        current_msg: BufferedMessage,
+        *,
+        is_direct: bool,
+        addressed_to_bot: bool,
+        ephemeral: bool,
+        original_msg_id: str | int | None,
+        route: PendingRoute | None,
+    ) -> None:
+        if slot.followup is not None:
+            merged_fragments = _merge_fragments(slot.followup.fragments, entry.fragments)
+            _merge_pending_message(slot.followup.msg, current_msg)
+            slot.followup.is_direct = slot.followup.is_direct or is_direct
+            slot.followup.addressed_to_bot = slot.followup.addressed_to_bot or addressed_to_bot
+            slot.followup.ephemeral = slot.followup.ephemeral and ephemeral
+            if slot.followup.original_msg_id is None and (
+                (route is None and slot.followup.route is None)
+                or (route is not None and route.same_destination(slot.followup.route))
+            ):
+                slot.followup.original_msg_id = original_msg_id
+            slot.followup.fragments = merged_fragments
+        else:
+            slot.followup = entry
+
     def advance_delivery_generation(self, key: tuple[str, str], generation: int) -> None:
         """Retire pending work without releasing the slot owned by the running turn."""
         slot = self._slots.get(key)
@@ -253,7 +344,14 @@ class InflightRegistry:
         slot = self._slots.get(key)
         generation = current_msg.delivery_generation
         if slot is None:
-            self._slots[key] = InflightSlot(started_at=now_ms, delivery_generation=generation)
+            raw_self_id = getattr(route.bot, "self_id", None) if route is not None else None
+            bot_self_id = str(raw_self_id) if isinstance(raw_self_id, (str, int)) and str(raw_self_id) else None
+            self._slots[key] = InflightSlot(
+                started_at=now_ms,
+                delivery_generation=generation,
+                live_user_id=getattr(current_msg, "user_id", None),
+                live_bot_self_id=bot_self_id,
+            )
             return "entered"
         if generation is not None:
             if slot.delivery_generation is not None and generation < slot.delivery_generation:
@@ -279,24 +377,16 @@ class InflightRegistry:
             # 旁观闲聊也不 latest-wins 了(“正常任务会被打趣驱逐”):
             # 已在队则把内容拼进同一跟进单,触发归属保留首条,文本/媒体不丢;
             # 它只承诺补一次跟进判断，真正的控制取舍由该轮 submit_control 登记。
-            if slot.followup is not None:
-                merged_fragments = _merge_fragments(slot.followup.fragments, entry.fragments)
-                _merge_pending_message(slot.followup.msg, current_msg)
-                slot.followup.is_direct = slot.followup.is_direct or is_direct
-                slot.followup.addressed_to_bot = slot.followup.addressed_to_bot or addressed_to_bot
-                # ephemeral 与防抖合并同规(两者皆无窗才无窗):任一片段来自
-                # 有窗语境,合并条目就按有窗跑——错开新窗比少跑一发更贵。
-                slot.followup.ephemeral = slot.followup.ephemeral and ephemeral
-                # 来源保留首条：与 BufferedMessage.id 首条同源，
-                # 钉锚不再出现“插件 ID 取首条、平台 ID 取末条”的错位。
-                if slot.followup.original_msg_id is None and (
-                    (route is None and slot.followup.route is None)
-                    or (route is not None and route.same_destination(slot.followup.route))
-                ):
-                    slot.followup.original_msg_id = original_msg_id
-                slot.followup.fragments = merged_fragments
-            else:
-                slot.followup = entry
+            self._merge_into_followup(
+                slot,
+                entry,
+                current_msg,
+                is_direct=is_direct,
+                addressed_to_bot=addressed_to_bot,
+                ephemeral=ephemeral,
+                original_msg_id=original_msg_id,
+                route=route,
+            )
             return "queued"
 
         for queued in slot.commissions:
@@ -316,6 +406,20 @@ class InflightRegistry:
                 queued.fragments = merged_fragments
                 return "queued"
         if len(slot.commissions) >= MAX_PENDING_COMMISSIONS:
+            if slot.reply_batch_busy:
+                # 发送批期间暂存进已有 followup 合并槽，不因原委托上限丢掉可 steer 的消息；
+                # 逐行身份与媒体由 fragments 保留。
+                self._merge_into_followup(
+                    slot,
+                    entry,
+                    current_msg,
+                    is_direct=is_direct,
+                    addressed_to_bot=addressed_to_bot,
+                    ephemeral=ephemeral,
+                    original_msg_id=original_msg_id,
+                    route=route,
+                )
+                return "queued"
             # queue_full 静默丢弃是设计定案(勿“修”成贴表情/报错):
             # 反馈表情用户看不明白、还可能被刺激反复 @ 刷屏;委托被丢用户自己会察觉
             # 再找 bot。代价不对称,静默是对的。

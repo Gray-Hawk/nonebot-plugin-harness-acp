@@ -98,6 +98,12 @@ class ACPClient:
     async def cancel_acp(self, session_key: str) -> bool:
         return self._acp_host is not None and await self._acp_host.cancel_current(session_key)
 
+    async def steer_acp(self, session_key: str, content: UserContent) -> bool:
+        """向在跑 ACP 会话中途插入消息（绕过单会话串行锁，仅在适配器声明 steer 时生效）。"""
+        if self._acp_host is None:
+            return False
+        return await self._acp_host.steer(session_key, content)
+
     async def clear_acp_session(self, session_key: str, *, cancel: bool) -> bool:
         if self._acp_host is None:
             return True  # No process-local attachment; do not connect just to clear.
