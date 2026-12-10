@@ -5,6 +5,10 @@ nonebot_plugin_harness_acp/cli.py
 nonebot_plugin_harness_acp/config.py
 nonebot_plugin_harness_acp/core/__init__.py
 nonebot_plugin_harness_acp/core/acp/__init__.py
+nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/__init__.py
+nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/client.py
+nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/sandbox.py
+nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/text_units.py
 nonebot_plugin_harness_acp/core/acp/adapters/standard_stdio.py
 nonebot_plugin_harness_acp/core/acp/adapters/v1_stdio/__init__.py
 nonebot_plugin_harness_acp/core/acp/adapters/v1_stdio/forms.py
@@ -43,6 +47,7 @@ nonebot_plugin_harness_acp/core/identity.py
 nonebot_plugin_harness_acp/core/image_inline.py
 nonebot_plugin_harness_acp/core/inflight.py
 nonebot_plugin_harness_acp/core/log_throttle.py
+nonebot_plugin_harness_acp/core/mcp_tools.py
 nonebot_plugin_harness_acp/core/media_config.py
 nonebot_plugin_harness_acp/core/media_patterns.py
 nonebot_plugin_harness_acp/core/media_payload.py
@@ -114,6 +119,7 @@ nonebot_plugin_harness_acp/memory/index.py
 nonebot_plugin_harness_acp/memory/ingest.py
 nonebot_plugin_harness_acp/memory/maintenance.py
 nonebot_plugin_harness_acp/memory/models.py
+nonebot_plugin_harness_acp/memory/qq_history.py
 nonebot_plugin_harness_acp/memory/query.py
 nonebot_plugin_harness_acp/memory/recall.py
 nonebot_plugin_harness_acp/memory/service.py

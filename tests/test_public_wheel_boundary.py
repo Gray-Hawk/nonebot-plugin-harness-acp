@@ -11,8 +11,9 @@ from scripts.pack_wheel import PACKAGE_DIR_NAME, build_wheel, stage_tree
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {
     '__init__.py', 'cli.py', 'core/acp/host.py', 'core/acp/v2.py',
+    'core/acp/adapters/agy_stdio/client.py',
     'core/acp/adapters/standard_stdio.py', 'core/acp/adapters/v1_stdio/__init__.py',
-    'core/acp_client.py',
+    'core/acp_client.py', 'core/mcp_tools.py',
     'handlers/message.py', 'core/delivery_ledger.py', 'memory/service.py',
     'memory/recall.py', 'skill/SKILL.md', 'mcp/server.py',
 }
