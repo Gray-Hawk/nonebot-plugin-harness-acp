@@ -623,10 +623,10 @@ async def handle_approve(bot: Bot, event: Event, matcher: Matcher, args: alconna
     choice = parts[0].lower() if parts else ""
     token = parts[1] if len(parts) >= 2 else None
     form = choice == 'answer' and target.private and len(parts) == 3
-    if (not form and (choice not in {"once", "session", "always", "deny"} or len(parts) > 2)
+    if (not form and (choice not in {"once", "session", "always", "deny", "deny_all"} or len(parts) > 2)
             or (token is not None and not is_acp_approval_id(token))):
         await alconna.UniMessage(
-            f"用法: {_display_cmd('approve')} <once|session|always|deny> <ACP token>"
+            f"用法: {_display_cmd('approve')} <once|session|deny|deny_all> <ACP token>"
             f"(当前挂起 {approvals_pending_count()} 条)"
         ).send(target=target, bot=bot)
         return

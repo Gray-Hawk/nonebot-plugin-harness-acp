@@ -129,9 +129,17 @@ def _make_approval_notify(
             # The admin command must correlate to this exact live ACP request.
             request_id=str(approval.get("request_id") or ""),
         )
+        lists = load_user_lists()
+        from ..core.approval_policy import load_approval_policy
+        masters = getattr(lists, "master_users", None)
+        recipients = (
+            set(masters)
+            if load_approval_policy().notify_masters_only and masters is not None
+            else set(lists.admin_users)
+        )
         sent = await approvals_notify_admins(
             bot=bot, adapter_name=adapter_name, entry=entry,
-            admin_users=set(load_user_lists().admin_users),
+            admin_users=recipients,
         )
         logger.info(
             f"[ACP approval] 审批挂起 #{entry.approval_id} run={entry.run_id} "

@@ -170,7 +170,11 @@ class ProductionHost:
         self._warned_no_system_prompt = False
 
     async def close(self):
-        await self.candidate.close()
+        from .internal_task import aux_session_pool
+        try:
+            await aux_session_pool.close_all()
+        finally:
+            await self.candidate.close()
 
     async def health_check(self):
         try:
@@ -407,6 +411,21 @@ class ProductionHost:
                         stream_queue.close_batch(stream_batch)
                         stream_batch += 1
 
+            eval_permission = None
+            if approval_callback is not None and not native_command:
+                from ..approval_policy import evaluate_permission
+
+                async def eval_permission(preview_text: str, perm_params: dict):
+                    return await evaluate_permission(
+                        session_key=session_key,
+                        adapter_name=str(scope['adapter']),
+                        is_private=bool(scope['is_private']),
+                        user_id=str(scope['user_id']),
+                        group_id=scope['group_id'],
+                        preview_text=preview_text,
+                        params=perm_params,
+                    )
+
             try:
                 raw, images = await self.candidate.chat(
                     session_key=session_key, content=content, system_prompt=prompt_blocks,
@@ -420,6 +439,7 @@ class ProductionHost:
                     **({'parent_session': parent_sid} if parent_sid else {}),
                     **({'on_unit': on_stream_unit} if on_stream_unit is not None else {}),
                     **({'on_tool_boundary': on_tool_boundary} if on_tool_boundary is not None else {}),
+                    **({'permission_evaluator': eval_permission} if eval_permission is not None else {}),
                 )
             except (CandidateInterrupted, StaleGenerationError):
                 stream_cancelled = True

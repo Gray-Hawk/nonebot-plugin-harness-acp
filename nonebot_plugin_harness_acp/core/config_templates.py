@@ -314,9 +314,15 @@ ENV_SPEC: list[tuple[str, Any, str, list[str]]] = [
         ],
     ),
     (
+        "AGENT_AUX_MODEL", "", "str",
+        [
+            "内部辅助轻量模型标识，统一供长期记忆后台抽取与 L2 智能审批等可选功能共用；留空按默认配置执行。重启生效。",
+        ],
+    ),
+    (
         "AGENT_MEMORY_EXTRACT_MODEL", "", "str",
         [
-            "长期向量记忆后台事实抽取使用的模型标识；留空按默认配置执行。重启生效。",
+            "历史兼容别名（优先读取 AGENT_AUX_MODEL）；新配置请直接填写 AGENT_AUX_MODEL。重启生效。",
         ],
     ),
     (
@@ -898,6 +904,101 @@ YAML_SPECS: dict[str, list[Any]] = {
             example=[],
         ),
     ],
+    "approval_policy.yaml": [
+        _Header([
+            "三层工具审批策略配置（approval_policy.yaml）：L1 机械规则 → L2 独立辅助模型 → L3 人工四档 /approve。",
+            "落位：<AGENT_PLUGIN_CUSTOM_DIR>/approval_policy.yaml（未配置该目录时用 localstore 插件数据目录）。",
+            "加载：启动缓存 + 管理员 /reload-config 手动热载；L2 模型共用启动项 AGENT_AUX_MODEL。",
+        ]),
+        _Key(
+            "enabled",
+            True,
+            [
+                "三层审批策略总开关：true = 启用 L1/L2/L3 分层审批与 24h 会话记忆；false = 全部权限请求直通人工 /approve。",
+            ],
+            type_="bool",
+        ),
+        _Key(
+            "master_private_auto_approve",
+            True,
+            [
+                "显式 master_users 主人私聊是否由 L1 自动放行常规操作（默认开启）。",
+            ],
+            type_="bool",
+        ),
+        _Key(
+            "master_private_block_destructive",
+            True,
+            [
+                "主人私聊自动放行时，是否仍对极窄毁灭性命令（如 rm -rf /、写盘设备）保留 L3 人工确认。",
+            ],
+            type_="bool",
+        ),
+        _Key(
+            "notify_masters_only",
+            True,
+            [
+                "L3 人工审批通知是否仅发送给 user_lists.yaml 中显式配置的 master_users（默认开启；未配置 master_users 字段时兼容既有 admin_users）。",
+            ],
+            type_="bool",
+        ),
+        _Key(
+            "l2_enabled",
+            True,
+            [
+                "是否启用 L2 智能审批（复用 AGENT_AUX_MODEL）；关闭或未配置辅助模型时直接退回 L3 人工审批。",
+            ],
+            type_="bool",
+        ),
+        _Key(
+            "l2_timeout_sec",
+            15.0,
+            [
+                "L2 单次智能审单超时秒数；超时、报错或输出非合法 JSON 一律 fail-closed 转人工。",
+            ],
+            type_="float",
+        ),
+        _Key(
+            "l2_session_idle_sec",
+            120.0,
+            [
+                "同一业务会话内沿用同一个 L2 审批会话的空闲窗口秒数（默认 120 秒）；超期自动回收并起新会话。",
+            ],
+            type_="float",
+        ),
+        _Key(
+            "l2_session_max_turns",
+            10,
+            [
+                "单个 L2 审批会话最多连续复用的轮数上限，超过后自动轮换新会话。",
+            ],
+            type_="int",
+        ),
+        _Key(
+            "session_grant_ttl_sec",
+            86400.0,
+            [
+                "人工选择 session（同意本次会话）或 deny_all（拒绝本次会话全部）时的内存有效期秒数，默认 24 小时。",
+            ],
+            type_="float",
+        ),
+        _Key(
+            "read_allow_dirs",
+            [],
+            [
+                "L1 额外允许群聊自动只读放行的目录路径列表（默认已包含插件 scratch 与 media_allow_dirs）。",
+            ],
+            type_="list",
+        ),
+        _Key(
+            "custom_rules",
+            [],
+            [
+                "外置例外／超控规则（自然语言条目列表），原样注入 L2 智能审批提示词，支持 /reload-config 热载。",
+            ],
+            type_="list",
+        ),
+    ],
 }
 
 # --------------------------------------------------------------------------- #
@@ -943,6 +1044,7 @@ CHAT_CONFIG_TEMPLATE: str = TEMPLATES["chat_config.yaml"]
 MISC_CONFIG_TEMPLATE: str = TEMPLATES["misc_config.yaml"]
 MEDIA_CONFIG_TEMPLATE: str = TEMPLATES["media_config.yaml"]
 USER_LISTS_TEMPLATE: str = TEMPLATES["user_lists.yaml"]
+APPROVAL_POLICY_TEMPLATE: str = TEMPLATES["approval_policy.yaml"]
 
 
 def _env_quote(value: object) -> str:

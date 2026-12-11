@@ -1,0 +1,36 @@
+三层工具审批策略配置（approval_policy.yaml）：L1 机械规则 → L2 独立辅助模型 → L3 人工四档 /approve。
+落位：<AGENT_PLUGIN_CUSTOM_DIR>/approval_policy.yaml（未配置该目录时用 localstore 插件数据目录）。
+加载：启动缓存 + 管理员 /reload-config 手动热载；L2 模型共用启动项 AGENT_AUX_MODEL。
+
+# 三层审批策略总开关：true = 启用 L1/L2/L3 分层审批与 24h 会话记忆；false = 全部权限请求直通人工 /approve。
+enabled: true
+
+# 显式 master_users 主人私聊是否由 L1 自动放行常规操作（默认开启）。
+master_private_auto_approve: true
+
+# 主人私聊自动放行时，是否仍对极窄毁灭性命令（如 rm -rf /、写盘设备）保留 L3 人工确认。
+master_private_block_destructive: true
+
+# L3 人工审批通知是否仅发送给 user_lists.yaml 中显式配置的 master_users（默认开启；未配置 master_users 字段时兼容既有 admin_users）。
+notify_masters_only: true
+
+# 是否启用 L2 智能审批（复用 AGENT_AUX_MODEL）；关闭或未配置辅助模型时直接退回 L3 人工审批。
+l2_enabled: true
+
+# L2 单次智能审单超时秒数；超时、报错或输出非合法 JSON 一律 fail-closed 转人工。
+l2_timeout_sec: 15.0
+
+# 同一业务会话内沿用同一个 L2 审批会话的空闲窗口秒数（默认 120 秒）；超期自动回收并起新会话。
+l2_session_idle_sec: 120.0
+
+# 单个 L2 审批会话最多连续复用的轮数上限，超过后自动轮换新会话。
+l2_session_max_turns: 10
+
+# 人工选择 session（同意本次会话）或 deny_all（拒绝本次会话全部）时的内存有效期秒数，默认 24 小时。
+session_grant_ttl_sec: 86400.0
+
+# L1 额外允许群聊自动只读放行的目录路径列表（默认已包含插件 scratch 与 media_allow_dirs）。
+read_allow_dirs: []
+
+# 外置例外／超控规则（自然语言条目列表），原样注入 L2 智能审批提示词，支持 /reload-config 热载。
+custom_rules: []

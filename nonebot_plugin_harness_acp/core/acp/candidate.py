@@ -100,6 +100,8 @@ class _Turn:
     on_tool: Callable[[str, _Foreground, dict], None] | None = None
     on_tool_boundary: Callable[[dict], None] | None = None
     splitter: SectionStreamSplitter | None = None
+    session_key: str = ''
+    permission_evaluator: Callable[[str, dict], Awaitable[tuple[str, str]]] | None = None
     _idle_flush_handle: asyncio.TimerHandle | None = None
     _stream_v2_msg_id: str | None = None
     _stream_v2_lengths: dict[str, int] = field(default_factory=dict)
@@ -312,6 +314,8 @@ class _Permission:
     answer: asyncio.Future[str | dict | None]
     notice: asyncio.Task | None = None
     parse_form: Callable[[str], dict] | None = None
+    session_key: str = ''
+    layered_choices: bool = False
 
 
 @dataclass
@@ -364,13 +368,20 @@ def _permission_preview(params: dict, bearer: str) -> str:
 
     title = plain(tool.get('title')) or plain(params.get('title')) or plain(tool.get('name')) or 'ACP 审批'
     command = subject if subject.get('type') == 'command' else raw_input
-    operation = plain(command.get('command'))
-    cwd = plain(command.get('cwd'))
+    operation = (
+        plain(command.get('command'))
+        or plain(command.get('CommandLine'))
+        or plain(command.get('command_line'))
+    )
+    cwd = plain(command.get('cwd')) or plain(command.get('Cwd'))
     locations = tool.get('locations')
     paths = ([plain(item.get('path')) for item in locations if isinstance(item, dict)]
              if isinstance(locations, list) else [])
-    path = plain(raw_input.get('path'))
-    paths = list(dict.fromkeys(p for p in [path, *paths] if p))
+    extra_paths = [
+        plain(raw_input.get(key))
+        for key in ('path', 'Path', 'file_path', 'FilePath', 'TargetFile', 'target_file')
+    ]
+    paths = list(dict.fromkeys(p for p in [*extra_paths, *paths] if p))
     return '\n'.join([title, f'操作: {operation or plain(tool.get("name")) or "Agent 未提供操作详情"}',
                       f'工作目录: {cwd or "Agent 未提供"}', *(f'路径: {p}' for p in paths)])
 
@@ -668,10 +679,34 @@ class Candidate:
 
         if not choices:
             return None
+
+        layered = False
+        notice_choices = list(choices)
+        if parse_form is None and turn.permission_evaluator is not None:
+            action, reason = await turn.permission_evaluator(preview, params)
+            # 评估期间回合可能已结束或换代，二次确认回合仍有效。
+            if (self._turns.get(sid) is not turn or turn.permission_epoch != epoch
+                    or not self._accept_foreground_permission(sid)):
+                return None
+            if action == 'allow':
+                return choices.get('once')
+            if action == 'deny':
+                return choices.get('deny')
+            if reason:
+                preview = f'{preview}\n审批说明: {reason}'
+            # L3 四档人工选项（NB 内存按 session_key 管 24h 会话记忆，永不向对端传 allow_always）。
+            choices.pop('always', None)
+            if turn.session_key and 'once' in choices:
+                layered = True
+                notice_choices = ['once', 'session', 'deny', 'deny_all']
+
         # One local correlation token, not an upstream execution ID on the wire.
         token = f'acp-{uuid.uuid4().hex}'
         answer: asyncio.Future[str | dict | None] = asyncio.get_running_loop().create_future()
-        pending = self._permissions[token] = _Permission(turn, choices, answer, parse_form=parse_form)
+        pending = self._permissions[token] = _Permission(
+            turn, choices, answer, parse_form=parse_form,
+            session_key=turn.session_key, layered_choices=layered,
+        )
         from ..approvals import _approval_expiry_sec
         notify = turn.approval
 
@@ -680,7 +715,7 @@ class Candidate:
                 return
             await notify({
                 'run_id': token, 'request_id': token, 'command': preview,
-                'choices': list(choices),
+                'choices': notice_choices,
             })
 
         notice = pending.notice = asyncio.create_task(publish())
@@ -714,6 +749,18 @@ class Candidate:
                 return False, '回答不符合 ACP 表单'
             self._finish_permission(token, pending, data)
             return True, 'answer'  # Never echo form data to IM or logs.
+        if pending.layered_choices and choice in ('session', 'deny_all'):
+            from ..approval_policy import session_approval_grants
+            if choice == 'session':
+                if 'once' not in pending.choices:
+                    return False, '上游没有提供该审批选项'
+                session_approval_grants.grant_session(pending.session_key)
+                outcome = pending.choices['once']
+            else:
+                session_approval_grants.deny_all_session(pending.session_key)
+                outcome = pending.choices.get('deny')
+            self._finish_permission(token, pending, outcome)
+            return True, choice
         if choice == 'deny' and choice not in pending.choices:
             outcome = None  # Standard cancelled outcome is also a denial.
         elif choice not in pending.choices:
@@ -802,7 +849,7 @@ class Candidate:
                    idempotency_key: str, approval_callback=None, activity_callback=None,
                    on_completed=None, recover_compactions=False, native_command=None,
                    issue_mcp=None, on_tool=None, turn_context=None, parent_session=None,
-                   on_unit=None, on_tool_boundary=None) -> tuple[str, list[str]]:
+                   on_unit=None, on_tool_boundary=None, permission_evaluator=None) -> tuple[str, list[str]]:
         if not session_key:
             raise CandidateRefusal('候选 ACP 需要现有 NB 会话标识')
         try:
@@ -823,7 +870,8 @@ class Candidate:
                 return await self._chat(session_key, blocks, system_prompt, idempotency_key,
                                         approval_callback, activity_callback,
                                         on_completed, lifetime, recover_compactions, native_command, issue_mcp, on_tool,
-                                        turn_context, parent_session, on_unit, on_tool_boundary)
+                                        turn_context, parent_session, on_unit, on_tool_boundary,
+                                        permission_evaluator=permission_evaluator)
             except PromptNotSubmitted as exc:
                 raise CandidateRefusal(str(exc)) from None
             finally:
@@ -832,7 +880,7 @@ class Candidate:
     async def _chat(self, session_key: str, blocks: list[dict], system_prompt: str, idempotency_key: str,
                     approval_callback, activity_callback, on_completed, lifetime: _ChatLifetime, recover_compactions,
                     native_command, issue_mcp, on_tool, turn_context, parent_session, on_unit=None,
-                    on_tool_boundary=None) -> tuple[str, list[str]]:
+                    on_tool_boundary=None, *, permission_evaluator=None) -> tuple[str, list[str]]:
         # A slash request only addresses the live attachment. Never connect, resume,
         # or inject policies around the command text; an unadvertised prompt can chat.
         if parent_session is not None:
@@ -935,7 +983,8 @@ class Candidate:
             raise CandidateRefusal('候选 ACP 会话尚未空闲，未提交消息')
         splitter = SectionStreamSplitter(on_unit) if on_unit is not None else None
         turn = _Turn(approval_callback, activity_callback, on_tool=on_tool,
-                     on_tool_boundary=on_tool_boundary, splitter=splitter)
+                     on_tool_boundary=on_tool_boundary, splitter=splitter,
+                     session_key=session_key, permission_evaluator=permission_evaluator)
         self._turns[sid] = turn
         if complete := getattr(client, 'prompt_to_completion', None):
             turn.terminal_rpc = True
@@ -1119,6 +1168,10 @@ class Candidate:
 
     async def clear_session(self, session_key: str, *, cancel: bool) -> bool:
         """Retire one NB binding; never delete the peer's transcript."""
+        from ..approval_policy import session_approval_grants
+        from .internal_task import aux_session_pool
+        session_approval_grants.clear(session_key)
+        await aux_session_pool.close_session(f'approval:{session_key}')
         credential = self._mcp_credentials.get(self._session_ids.get(session_key))
         if credential is not None:
             credential.closing = True

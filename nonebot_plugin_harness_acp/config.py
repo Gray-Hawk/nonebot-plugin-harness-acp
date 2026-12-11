@@ -47,7 +47,10 @@ class Config(BaseModel):
     agent_memory_data_dir: str = Field("", alias="agent_memory_data_dir")
     agent_memory_embedding_model: str = Field("BAAI/bge-small-zh-v1.5", alias="agent_memory_embedding_model")
     agent_memory_embedding_cache_dir: str = Field("", alias="agent_memory_embedding_cache_dir")
+    agent_aux_model: str = Field("", alias="agent_aux_model")
+    """AGENT_AUX_MODEL：内部辅助轻量模型标识，统一供记忆抽取与 L2 智能审批等可选功能共用。"""
     agent_memory_extract_model: str = Field("", alias="agent_memory_extract_model")
+    """AGENT_MEMORY_EXTRACT_MODEL：历史兼容别名；优先读取 AGENT_AUX_MODEL。"""
     agent_memory_cross_scope_enabled: bool = Field(False, alias="agent_memory_cross_scope_enabled")
     """AGENT_MEMORY_CROSS_SCOPE_ENABLED：允许用户跨群聊／私聊召回本人名下的 shareable 非隐私事实（默认关闭）。"""
 
@@ -117,6 +120,15 @@ class Config(BaseModel):
         ):
             raise ValueError("AGENT_ACP_BEARER must be a valid bearer for a remote standard Agent")
         return self
+
+
+def resolve_aux_model(cfg: Config | None = None) -> str:
+    """读取内部辅助轻量模型标识：优先 AGENT_AUX_MODEL，缺省回退旧键 AGENT_MEMORY_EXTRACT_MODEL。"""
+    target = plugin_config if cfg is None else cfg
+    primary = str(getattr(target, "agent_aux_model", "") or "").strip()
+    if primary:
+        return primary
+    return str(getattr(target, "agent_memory_extract_model", "") or "").strip()
 
 
 plugin_config = get_plugin_config(Config)

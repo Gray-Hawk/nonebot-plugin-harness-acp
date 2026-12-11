@@ -171,6 +171,8 @@ class MemoryServiceConfig:
 
 def config_from_plugin_config(plugin_config: Any) -> MemoryServiceConfig:
     """把启动配置里的记忆开关/路径/模型设置映射成服务配置。"""
+    from ..config import resolve_aux_model  # noqa: PLC0415
+
     return MemoryServiceConfig(
         enabled=bool(getattr(plugin_config, "agent_memory_enabled", False)),
         data_dir=(
@@ -187,7 +189,7 @@ def config_from_plugin_config(plugin_config: Any) -> MemoryServiceConfig:
             if str(getattr(plugin_config, "agent_memory_embedding_cache_dir", "") or "").strip()
             else None
         ),
-        extract_model=str(getattr(plugin_config, "agent_memory_extract_model", "") or ""),
+        extract_model=resolve_aux_model(plugin_config),
         admin_enabled=True,
         cross_scope_enabled=bool(
             getattr(plugin_config, "agent_memory_cross_scope_enabled", False)
