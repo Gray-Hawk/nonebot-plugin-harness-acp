@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 SEPARATOR = "§"
 MAX_BODY_CHARS = 4000
 # 发送单元类型。
@@ -150,3 +152,212 @@ def decisions_from_text(text: str, *, max_body_chars: int | None = MAX_BODY_CHAR
         {"body": unit, "should_reply": True}
         for unit in split_text_units(text, max_body_chars=max_body_chars)
     ]
+
+
+def _normalize_with_origin(text: str) -> tuple[str, list[int]]:
+    """把 CRLF／CR 归一化为 ``\\n``，同时记住每个归一化字符在原串中的下标。"""
+    chars: list[str] = []
+    origin: list[int] = []
+    index = 0
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if char == "\r":
+            chars.append("\n")
+            origin.append(index)
+            index += 2 if index + 1 < size and text[index + 1] == "\n" else 1
+        else:
+            chars.append(char)
+            origin.append(index)
+            index += 1
+    origin.append(size)
+    return "".join(chars), origin
+
+
+def _line_offsets(lines: list[str]) -> list[int]:
+    offsets = [0]
+    for line in lines[:-1]:
+        offsets.append(offsets[-1] + len(line) + 1)
+    return offsets
+
+
+def take_closed_units(
+    text: str,
+    *,
+    max_body_chars: int = MAX_BODY_CHARS,
+    flush_tail: bool = False,
+) -> tuple[list[str], str]:
+    """全局流式增量切分：取出已经闭合的正文单位，返回 ``(units, remainder)``。
+
+    与 :func:`split_text_units` 共享同一套独立开闭对协议，避免流式与终态分歧：
+    - 帧尾未以换行结束的行不判为整行标记（避免拆帧误判 ``§B`` 的前半截）；
+    - ``flush_tail=True`` 用于自然停顿（工具调用边界／短空闲超时）：若末行无尾换行
+      但整行恰好是 ``§`` 且与前面开口构成偶数闭合对，立刻闭合吐出；
+    - 单单位超 ``max_body_chars`` 立刻抛 :class:`TextUnitsError`（fail-closed）。
+    """
+    source = text or ""
+    raw, origin = _normalize_with_origin(source)
+    if not raw:
+        return [], ""
+    lines = raw.split("\n")
+    ended = len(lines) if raw.endswith("\n") else len(lines) - 1
+    if flush_tail and ended < len(lines) and lines[-1] == SEPARATOR:
+        prior_marks = sum(1 for index in range(ended) if lines[index] == SEPARATOR)
+        if prior_marks % 2 == 1:
+            ended = len(lines)
+    positions = [index for index in range(ended) if lines[index] == SEPARATOR]
+    if not positions:
+        return [], source
+
+    offsets = _line_offsets(lines)
+    units: list[str] = []
+    previous_close: int | None = None
+    pair_count = len(positions) // 2
+    if pair_count == 0:
+        first_open = positions[0]
+        head = "\n".join(lines[:first_open]).strip()
+        if head:
+            _warn_dropped(_MISSING_OPEN, head)
+        return [], source[origin[offsets[first_open]] :]
+
+    head = "\n".join(lines[: positions[0]]).strip()
+    if head:
+        _warn_dropped(_MISSING_OPEN, head)
+    for pair in range(pair_count):
+        start = positions[pair * 2]
+        end = positions[pair * 2 + 1]
+        if previous_close is not None:
+            stray = "\n".join(lines[previous_close + 1 : start]).strip()
+            if stray:
+                _warn_dropped(_MISSING_OPEN, stray)
+        body = "\n".join(lines[start + 1 : end]).strip()
+        previous_close = end
+        if not body:
+            continue
+        validate_body_length(body, max_body_chars=max_body_chars)
+        units.append(body)
+
+    if len(positions) % 2 == 1:
+        next_open = positions[-1]
+        if previous_close is not None:
+            stray = "\n".join(lines[previous_close + 1 : next_open]).strip()
+            if stray:
+                _warn_dropped(_MISSING_OPEN, stray)
+        return units, source[origin[offsets[next_open]] :]
+
+    assert previous_close is not None
+    after_close = offsets[previous_close] + len(lines[previous_close])
+    if previous_close + 1 < len(lines):
+        after_close += 1
+    return units, source[origin[after_close] :]
+
+
+def has_flushable_tail(text: str) -> bool:
+    """判断缓冲末尾是否存在“缺尾换行但已配平闭合”的 ``§`` 行（无副作用）。"""
+    raw = normalize_section_text(text)
+    if not raw or raw.endswith("\n"):
+        return False
+    lines = raw.split("\n")
+    if lines[-1] != SEPARATOR:
+        return False
+    prior_marks = sum(1 for line in lines[:-1] if line == SEPARATOR)
+    return prior_marks % 2 == 1
+
+
+class SectionStreamSplitter:
+    """全适配器共用的单一流式 ``§`` 切分器。
+
+    行为以历史 Runs 实时投递为基准：
+    - 文本帧到达时增量切出所有已闭合信封并立即通知 ``on_unit``；
+    - 工具调用边界或短空闲停顿触发 ``flush_tail``，立即刷出无尾换行的完整闭合信封；
+    - 终态 ``finalize`` 补发剩余闭合信封；任何超限错误立即记录并在终态 fail-closed 抛出。
+    """
+
+    def __init__(
+        self,
+        on_unit: Callable[[dict], None] | None,
+        *,
+        max_body_chars: int = MAX_BODY_CHARS,
+    ) -> None:
+        self._on_unit = on_unit
+        self._max_body_chars = max_body_chars
+        self.pending: str = ""
+        self.error: TextUnitsError | None = None
+        self.emitted: list[str] = []
+        self.tail_flushed: bool = False
+        self._canonical_parts: list[str] = []
+
+    @property
+    def canonical_text(self) -> str:
+        return "".join(self._canonical_parts)
+
+    def has_flushable_tail(self) -> bool:
+        return self.error is None and has_flushable_tail(self.pending)
+
+    def _emit(self, units: list[str]) -> list[str]:
+        if not units:
+            return []
+        for body in units:
+            self.emitted.append(body)
+            if self._on_unit is not None:
+                self._on_unit({"body": body, "kind": TEXT_UNIT_KIND, "should_reply": True})
+        return units
+
+    def _ensure_canonical_newline(self) -> None:
+        if self._canonical_parts and not self._canonical_parts[-1].endswith("\n"):
+            self._canonical_parts.append("\n")
+
+    def feed(self, text: str) -> list[str]:
+        if not text or self.error is not None:
+            return []
+        self._canonical_parts.append(text)
+        try:
+            units, self.pending = take_closed_units(
+                self.pending + text, max_body_chars=self._max_body_chars
+            )
+        except TextUnitsError as exc:
+            self.error = exc
+            return []
+        return self._emit(units)
+
+    def flush_tail(self) -> list[str]:
+        if not self.pending or self.error is not None:
+            return []
+        try:
+            units, self.pending = take_closed_units(
+                self.pending, max_body_chars=self._max_body_chars, flush_tail=True
+            )
+        except TextUnitsError as exc:
+            self.error = exc
+            return []
+        if units:
+            self._ensure_canonical_newline()
+            self.tail_flushed = True
+        return self._emit(units)
+
+    def reset_segment(self) -> list[str]:
+        """跨消息／steer 轮边界：结算当前残余段并开启新段，不让相邻 ``§`` 粘连。"""
+        if self.error is not None:
+            return []
+        units: list[str] = []
+        if self.pending:
+            try:
+                units = split_text_units(self.pending, max_body_chars=self._max_body_chars)
+            except TextUnitsError as exc:
+                self.error = exc
+                self.pending = ""
+                return []
+            self.pending = ""
+        self._ensure_canonical_newline()
+        self.tail_flushed = True
+        return self._emit(units)
+
+    def finalize(self) -> list[str]:
+        if self.error is not None:
+            raise self.error
+        if not self.pending:
+            return []
+        remaining = self.pending
+        self.pending = ""
+        units = split_text_units(remaining, max_body_chars=self._max_body_chars)
+        return self._emit(units)

@@ -23,7 +23,7 @@ from nonebot_plugin_harness_acp.core import control_intent, delivery_plan  # noq
 from nonebot_plugin_harness_acp.core.acp import candidate as candidate_module  # noqa: E402
 from nonebot_plugin_harness_acp.core.acp import host as host_module  # noqa: E402
 from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio import client as client_module  # noqa: E402
-from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio.text_units import take_closed_units  # noqa: E402
+from nonebot_plugin_harness_acp.core.reply_sections import take_closed_units  # noqa: E402
 from nonebot_plugin_harness_acp.core.acp.host import ProductionHost  # noqa: E402
 from nonebot_plugin_harness_acp.core.active_session import ActiveSessionManager  # noqa: E402
 from nonebot_plugin_harness_acp.core.chat_result import ChatResult  # noqa: E402
@@ -522,6 +522,197 @@ class MessageTurnsStreamDedupeTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(sent_texts, ["好的这就退场"])
         self.assertIsNone(self.active.get_if_trigger_alive("milky", "1000000121", now_ms=1_796_900_001_000))
+
+
+class GlobalSplitterBoundaryAndAdapterParityTests(unittest.IsolatedAsyncioTestCase):
+    """验证全局唯一切分器：剥离 AGY 私有切分器后，标准 ACP v2／v1／AGY 统一流式＋空闲刷尾。"""
+
+    def test_no_parallel_agy_text_units_splitter_exists(self):
+        agy_dir = ROOT / "nonebot_plugin_harness_acp" / "core" / "acp" / "adapters" / "agy_stdio"
+        self.assertFalse((agy_dir / "text_units.py").exists())
+        self.assertFalse(hasattr(client_module, "CAP_STREAM_UNITS"))
+        self.assertFalse(hasattr(client_module.AgyStdioClient, "subscribe_units"))
+
+    async def test_standard_v2_streams_units_before_turn_completion_and_flushes_at_tool_call(self):
+        from nonebot_plugin_harness_acp.core.acp.session import Session
+
+        events_in_order: list[str] = []
+        finish_gate = asyncio.Event()
+        first_unit_arrived = asyncio.Event()
+
+        class _FakeV2Client:
+            supports_system_prompt = True
+            supports_resume = True
+            supports_close = True
+            supports_images = False
+            disconnected = False
+
+            def __init__(self, on_update):
+                self._on_update = on_update
+                self.sessions: dict[str, Session] = {}
+                self._disc = asyncio.Event()
+
+            async def new_session(self, cwd, *, system_prompt='', mcp_bearer=None):
+                self.sessions["s-v2"] = Session(state="idle")
+                return "s-v2"
+
+            async def prompt(self, sid, blocks, *, idempotency_key, on_inserted=None, on_rejected=None, **_kw):
+                self.sessions[sid].state = "running"
+                if on_inserted is not None:
+                    on_inserted("u-1")
+                self._on_update(sid, {"sessionUpdate": "state_update", "state": "running"})
+                self._on_update(sid, {"sessionUpdate": "user_message", "messageId": "u-1"})
+                # 1) 发出第一段无尾换行 § 信封，然后立刻调用工具：必须在工具开始前就投递给用户。
+                self._on_update(sid, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "a-1",
+                    "content": {"type": "text", "text": "§\n正在查标准v2\n§"},
+                })
+                self._on_update(sid, {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-1",
+                    "title": "lookup",
+                    "status": "in_progress",
+                })
+
+                async def _finish_later():
+                    await finish_gate.wait()
+                    self._on_update(sid, {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "a-2",
+                        "content": {"type": "text", "text": "§\n标准v2查完啦\n§"},
+                    })
+                    self._on_update(sid, {
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "terminal": {"stopReason": "end_turn"},
+                    })
+                    self.sessions[sid].state = "idle"
+
+                asyncio.create_task(_finish_later())
+
+            async def wait_disconnected(self):
+                await self._disc.wait()
+
+            async def close(self):
+                self._disc.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionKeyStore(Path(tmp) / "sk.db")
+            self.addCleanup(store.close)
+            manager = SessionManager()
+            manager.bind_store(store)
+            with patch.object(candidate_module, "session_manager", manager):
+                async def _connect(_url, **_kw):
+                    return _FakeV2Client(_kw["on_update"])
+
+                cand = candidate_module.Candidate("http://127.0.0.1:1", tmp, 5.0, "", connect=_connect)
+                self.addAsyncCleanup(cand.close)
+
+                def on_unit(dec):
+                    events_in_order.append(f"unit:{dec['body']}")
+                    first_unit_arrived.set()
+
+                def on_tool_boundary(_event):
+                    events_in_order.append("tool_boundary")
+
+                task = asyncio.create_task(cand.chat(
+                    session_key="qqtpc+private+1",
+                    content="查一下",
+                    system_prompt="",
+                    idempotency_key="idem-v2-stream",
+                    on_unit=on_unit,
+                    on_tool_boundary=on_tool_boundary,
+                ))
+                # 关键断言：回合尚未结束时，工具前的首条气泡已即时吐出且早于 tool_boundary！
+                await asyncio.wait_for(first_unit_arrived.wait(), timeout=2.0)
+                self.assertFalse(task.done())
+                self.assertEqual(events_in_order, ["unit:正在查标准v2", "tool_boundary"])
+
+                finish_gate.set()
+                raw, _images = await asyncio.wait_for(task, timeout=2.0)
+                self.assertEqual(
+                    events_in_order,
+                    ["unit:正在查标准v2", "tool_boundary", "unit:标准v2查完啦"],
+                )
+                from nonebot_plugin_harness_acp.core.reply_sections import split_text_units
+                self.assertEqual(split_text_units(raw), ["正在查标准v2", "标准v2查完啦"])
+
+    async def test_idle_tail_flush_releases_closed_section_without_trailing_newline(self):
+        """末尾无尾换行的完整 \\n§ 在短空闲超时后自动刷尾，不卡等后续工具或回合结束。"""
+        from nonebot_plugin_harness_acp.core.acp.session import Session
+
+        emitted: list[str] = []
+        emitted_event = asyncio.Event()
+        release_turn = asyncio.Event()
+
+        class _SlowTerminalClient:
+            supports_system_prompt = True
+            supports_resume = False
+            supports_close = False
+            supports_images = False
+            disconnected = False
+
+            def __init__(self, on_update):
+                self._on_update = on_update
+                self.sessions: dict[str, Session] = {}
+
+            async def new_session(self, cwd, *, system_prompt='', mcp_bearer=None):
+                self.sessions["s-idle"] = Session(state="idle")
+                return "s-idle"
+
+            async def prompt_to_completion(self, sid, blocks):
+                self.sessions[sid].state = "running"
+                # 故意发完不带尾换行的 \n§，然后长时间等待（既无 tool_call 也无 end_turn）。
+                self._on_update(sid, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "§\n后台跑着呢\n§"},
+                })
+                await release_turn.wait()
+                self._on_update(sid, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "§\n跑完收尾\n§"},
+                })
+                self.sessions[sid].state = "idle"
+                return "end_turn", ("§\n后台跑着呢\n§§\n跑完收尾\n§", [])
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionKeyStore(Path(tmp) / "sk.db")
+            self.addCleanup(store.close)
+            manager = SessionManager()
+            manager.bind_store(store)
+            with patch.object(candidate_module, "session_manager", manager), \
+                 patch.object(candidate_module, "STREAM_IDLE_FLUSH_SEC", 0.05):
+                async def _connect(_url, **_kw):
+                    return _SlowTerminalClient(_kw["on_update"])
+
+                cand = candidate_module.Candidate("http://127.0.0.1:1", tmp, 5.0, "", connect=_connect)
+                self.addAsyncCleanup(cand.close)
+
+                def on_unit(dec):
+                    emitted.append(dec["body"])
+                    emitted_event.set()
+
+                task = asyncio.create_task(cand.chat(
+                    session_key="qqtpc+private+2",
+                    content="跑个后台",
+                    system_prompt="",
+                    idempotency_key="idem-idle-flush",
+                    on_unit=on_unit,
+                ))
+                await asyncio.wait_for(emitted_event.wait(), timeout=2.0)
+                self.assertFalse(task.done())
+                self.assertEqual(emitted, ["后台跑着呢"])
+
+                release_turn.set()
+                raw, _images = await asyncio.wait_for(task, timeout=2.0)
+                self.assertEqual(emitted, ["后台跑着呢", "跑完收尾"])
+                from nonebot_plugin_harness_acp.core.reply_sections import split_text_units
+                # 规范化终态正文不会把两段粘成 §§。
+                self.assertEqual(split_text_units(raw), ["后台跑着呢", "跑完收尾"])
 
 
 if __name__ == "__main__":

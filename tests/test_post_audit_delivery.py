@@ -99,7 +99,8 @@ class PostClearDeliveryTests(fixture.LiveFixture, IsolatedAsyncioTestCase):
 
         if not private:
             field = 'should_exit_active' if exit_without_ack else 'pin_anchor'
-            self.assertTrue(control_intent.control_value(result.terminal_decisions[0], field))
+            first = (result.terminal_decisions or result.streamed_decisions)[0]
+            self.assertTrue(control_intent.control_value(first, field))
         history = self.store.get_recent('onebotv11', group, 10, owner_user_id='42' if private else None)
         bot_history = [row.qq_message_id for row in history if row.is_bot]
         now = int(time.time() * 1000)
@@ -111,13 +112,18 @@ class PostClearDeliveryTests(fixture.LiveFixture, IsolatedAsyncioTestCase):
             self.assertEqual(len(primary_calls), 1, 'an old reply was sent or retried after Clear')
             self.assertEqual(len(file_calls), int(hold_file))
             self.assertEqual(state, 'cancelled')
-            self.assertEqual(components, {
+            expected_base = {
                 'primary:0': ('sent' if hold_file else 'cancelled', 1, ['1001'] if hold_file else []),
                 'history:0': ('cancelled', 0, []),
                 'file:0:0': ('cancelled', int(hold_file), []),
-                'primary:1': ('cancelled', 0, []),
-                'history:1': ('cancelled', 0, []),
-            })
+            }
+            for cid, expected in expected_base.items():
+                self.assertEqual(components.get(cid), expected, cid)
+            # 若第二份正文在 /clear 前未及入账，则不应出现；若已入账也必须被完整取消且零发送。
+            for extra_cid in ('primary:1', 'history:1'):
+                if extra_cid in components:
+                    self.assertEqual(components[extra_cid], ('cancelled', 0, []), extra_cid)
+            self.assertLessEqual(set(components), set(expected_base) | {'primary:1', 'history:1'})
             self.assertEqual(bot_history, [], 'stale delivery added a bot reply to history')
             self.assertIsNone(window, 'stale delivery opened the active window')
             self.assertFalse(anchors, 'stale delivery pinned an anchor')

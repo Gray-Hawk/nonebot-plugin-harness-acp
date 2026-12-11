@@ -8,7 +8,6 @@ nonebot_plugin_harness_acp/core/acp/__init__.py
 nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/__init__.py
 nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/client.py
 nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/sandbox.py
-nonebot_plugin_harness_acp/core/acp/adapters/agy_stdio/text_units.py
 nonebot_plugin_harness_acp/core/acp/adapters/standard_stdio.py
 nonebot_plugin_harness_acp/core/acp/adapters/v1_stdio/__init__.py
 nonebot_plugin_harness_acp/core/acp/adapters/v1_stdio/forms.py

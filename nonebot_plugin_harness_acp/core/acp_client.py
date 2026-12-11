@@ -189,7 +189,10 @@ class ACPClient:
             )
             if lifetime.retired:
                 # Includes RPC failures before the Candidate took ownership.
-                return ChatResult(raw_text='', parse_failed=True, is_interrupted=True)
+                return ChatResult(
+                    raw_text='', parse_failed=True, is_interrupted=True,
+                    run_id=result.run_id, streamed_decisions=result.streamed_decisions,
+                )
             return result
 
 

@@ -5,8 +5,8 @@
 ``core/acp/registry.py`` 不新增条目，标准 v1／v2 后端一行不改。
 
 普通能力（文本、两轮、resume、取消、原生命令、动态命令投影）走 ACP v1；
-流式 § 单位、steer、``session/set_model`` 等额外能力由
-:class:`~.client.AgyExtension` 显式声明，宿主按能力调用。
+steer、``session/set_model`` 等额外能力由
+:class:`~.client.AgyExtension` 显式声明，宿主按能力调用；流式 ``§`` 切分统一走全局切分器。
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from .client import (
     CAP_MODEL_SELECT,
     CAP_NATIVE_COMPACT,
     CAP_STEER,
-    CAP_STREAM_UNITS,
     CAP_SYSTEM_PROMPT_APPEND,
     AgyExtension,
     AgySession,
@@ -30,7 +29,6 @@ __all__ = [
     "CAP_MODEL_SELECT",
     "CAP_NATIVE_COMPACT",
     "CAP_STEER",
-    "CAP_STREAM_UNITS",
     "CAP_SYSTEM_PROMPT_APPEND",
     "AgyExtension",
     "AgySession",

@@ -252,8 +252,10 @@ class ProductionHost:
         def attach_streamed(chat_result: ChatResult) -> ChatResult:
             if streamed_sink:
                 chat_result.streamed_decisions = list(streamed_sink)
-                if not chat_result.run_id:
-                    chat_result.run_id = run_id
+            elif stream_queue is not None and stream_queue.observed:
+                chat_result.streamed_decisions = list(stream_queue.observed)
+            if chat_result.streamed_decisions and not chat_result.run_id:
+                chat_result.run_id = run_id
             return chat_result
 
         def observe(sid, terminal, receipt, matched):
@@ -348,14 +350,13 @@ class ProductionHost:
                 return session_manager.issue_acp_mcp(session_key, route, scope['delivery_generation'] or 0,
                                                      scope['bot_self_id'])
 
-            extension = getattr(wire, 'extension', None) if wire is not None else None
+            # 全局默认流式切分：凡是启用了结构化 § 信封的适配器（标准 ACP v2／v1／AGY）
+            # 统一走公共切分器与 StreamDeliveryQueue，不再卡任何适配器扩展能力声明。
             can_stream = (
                 stream_callback is not None
                 and scope['expect_structured']
                 and not basic_standard
                 and not native_command
-                and extension is not None
-                and 'stream_units' in getattr(extension, 'capabilities', frozenset())
             )
             on_stream_unit = None
             on_tool_boundary = None
@@ -363,16 +364,30 @@ class ProductionHost:
                 interval_sec = getattr(stream_callback, 'interval_sec', None)
                 if interval_sec is None:
                     interval_sec = load_chat_config().reply_segment_interval_sec
+                stream_clock = getattr(stream_callback, 'clock', None)
+                stream_sleep = getattr(stream_callback, 'sleep', None)
                 stream_queue = StreamDeliveryQueue(
                     stream_callback, run_id, streamed_sink, interval_sec=interval_sec,
+                    **({'clock': stream_clock} if callable(stream_clock) else {}),
+                    **({'sleep': stream_sleep} if callable(stream_sleep) else {}),
                 )
                 stream_batch = 0
+                stream_unit_index = 0
 
                 def on_stream_unit(unit_decision: dict) -> None:
+                    nonlocal stream_unit_index
                     if not isinstance(unit_decision, dict) or not unit_decision.get('should_reply'):
                         return
                     body = str(unit_decision.get('body') or '').strip()
                     if not body:
+                        return
+                    idx = stream_unit_index
+                    stream_unit_index += 1
+                    if idx < len(request.before_control):
+                        # 控制边界回执已先登记过该位置的正文：复用同一决策对象，避免重复入队或误吃控制。
+                        decision = request.before_control[idx]
+                        if stream_queue is not None:
+                            stream_queue.put(decision, batch=stream_batch)
                         return
                     decision = dict(unit_decision)
                     if control_key is not None:
@@ -418,8 +433,10 @@ class ProductionHost:
                 return ChatResult(raw_text='', parse_failed=True, parse_failed_reason='acp_binary_output_unsupported')
             plan, components = None, ()
             if scope['expect_structured']:
-                section_text = ('\n'.join(foreground.text_messages())
-                                if (standard_control or native_command) and foreground is not None else raw)
+                section_text = (raw if stream_queue is not None
+                                else '\n'.join(foreground.text_messages())
+                                if (standard_control or native_command) and foreground is not None
+                                else raw)
                 sectioned = (not basic_standard or (standard_control or native_command)
                              and section_text.lstrip('\r\n').startswith(('§\n', '§\r\n')))
                 if not sectioned:
@@ -507,7 +524,7 @@ class ProductionHost:
             unobserved_state = 'cancelled'
             return attach_streamed(ChatResult(raw_text='', is_interrupted=True, parse_failed=True))
         except StaleGenerationError:
-            return stale()
+            return attach_streamed(stale())
         except TextUnitsError as exc:
             unobserved_state = 'failed'
             return attach_streamed(ChatResult(raw_text='', parse_failed=True, parse_failed_reason=f'text_{exc.reason}'))

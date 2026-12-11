@@ -42,7 +42,6 @@ from ...contract import PromptNotSubmitted, permission_result, report_update
 from ...rpc import ACPDisconnected, ACPError, ACPRequestError, ACPTimeout
 from ...session import Session, require_absolute
 from . import sandbox
-from .text_units import TextUnitsError, split_text_units, take_closed_units
 
 CLIENT_INFO = {"name": "nonebot-acp-client", "version": "0.1.0"}
 DEFAULT_ACP_ARGS: tuple[str, ...] = ("acp", "--process-per-session")
@@ -54,7 +53,6 @@ _STOP_REASONS = frozenset(("end_turn", "max_tokens", "max_turn_requests", "refus
 _MAX_FRAME = 32 * 1024 * 1024
 _SLASH_HEAD = re.compile(r"/([\w-]+)")
 
-CAP_STREAM_UNITS = "stream_units"
 CAP_STEER = "steer"
 CAP_MODEL_SELECT = "model_select"
 CAP_NATIVE_COMPACT = "native_compact"
@@ -115,10 +113,7 @@ class AgyTurn:
     sid: str
     live: str
     seq: int
-    on_unit: Callable[[dict[str, Any]], None] | None = None
     text: list[str] = field(default_factory=list)
-    pending: str = ""
-    sent: list[str] = field(default_factory=list)
     request_id: int | None = None
     future: asyncio.Future | None = None
     superseded: bool = False
@@ -150,12 +145,6 @@ class AgyExtension:
 
     def models(self, sid: str) -> list[dict]:
         return self.owner.advertised_models(sid)
-
-    def subscribe_units(self, sid: str, callback) -> None:
-        self.owner.subscribe_units(sid, callback)
-
-    def unsubscribe_units(self, sid: str) -> None:
-        self.owner.unsubscribe_units(sid)
 
 
 def _consume_future(future: "asyncio.Future") -> None:
@@ -285,13 +274,11 @@ class AgyStdioClient:
         self._control_turns: dict[str, bool] = {}
         self.agent_capabilities: dict = {}
         self.agent_info: dict | None = None
-        self._stream_listeners: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._turns: dict[str, list[AgyTurn]] = {}
         self._latest_turn: dict[str, AgyTurn] = {}
         self._streaming_turn: dict[str, AgyTurn] = {}
         self._finishing: set[str] = set()
         self._turn_seq = 0
-        self._text_errors: dict[str, str] = {}
         self._permission_tasks: set[asyncio.Task] = set()
         self._disconnected = asyncio.Event()
         self._closed = False
@@ -310,7 +297,7 @@ class AgyStdioClient:
         return isinstance(prompt, dict) and prompt.get("append") is True
 
     def _declared_capabilities(self) -> frozenset[str]:
-        caps = {CAP_STREAM_UNITS, CAP_STEER, CAP_NATIVE_COMPACT, CAP_MODEL_SELECT}
+        caps = {CAP_STEER, CAP_NATIVE_COMPACT, CAP_MODEL_SELECT}
         if self._advertises_system_prompt_append():
             caps.add(CAP_SYSTEM_PROMPT_APPEND)
         return frozenset(caps)
@@ -608,10 +595,9 @@ class AgyStdioClient:
                 if target is not None and not target.collect_text:
                     return
                 if target is not None and target is not current:
-                    if current is not None:
-                        self._seal_turn_remainder(current)
                     self._streaming_turn[live_sid] = target
                     target.boundary_seen = True
+                    report_update(self._on_update, sid, update)
             return
         if kind == "agent_message_chunk":
             content = update.get("content")
@@ -621,21 +607,18 @@ class AgyStdioClient:
             if not isinstance(text, str):
                 return
             turn = self._streaming_turn.get(live_sid)
-            if turn is None or not turn.collect_text or self._text_errors.get(turn.sid):
+            if turn is None or not turn.collect_text:
                 return
             turn.text.append(text)
-            # 只有真有 on_unit 订阅才做流式单位切分：纯 JSON 任务不扫 §。
-            if self._has_unit_hook(turn):
-                self._ingest_chunk(turn, text)
+            report_update(self._on_update, sid, update)
             return
         if kind == "agent_message":
             content = update.get("content")
             if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
                 turn = self._streaming_turn.get(live_sid)
-                if turn is not None and turn.collect_text and not self._text_errors.get(turn.sid):
+                if turn is not None and turn.collect_text:
                     turn.text.append(content["text"])
-                    if self._has_unit_hook(turn):
-                        self._ingest_chunk(turn, content["text"])
+                    report_update(self._on_update, sid, update)
             return
         if kind in ("available_commands_update", "config_option_update", "state_update"):
             session.apply_update(update)
@@ -643,38 +626,10 @@ class AgyStdioClient:
             session.usage = update
             self._observe_usage(sid, live_sid, session, update)
         elif kind == "tool_call" or kind == "tool_call_update":
-            if kind == "tool_call":
-                turn = self._streaming_turn.get(live_sid)
-                if (turn is not None and turn.collect_text and turn.pending
-                        and not self._text_errors.get(turn.sid) and self._has_unit_hook(turn)):
-                    self._flush_chunk_tail(turn)
             session.patch_tool_preview(update)
         # 其余（thought/plan/usage/session_info）只刷新活动，不进入正文。
         if kind != "agent_thought_chunk":
             report_update(self._on_update, sid, update)
-
-    def _ingest_chunk(self, turn: AgyTurn, text: str) -> None:
-        try:
-            units, turn.pending = take_closed_units(turn.pending + text)
-        except TextUnitsError as exc:
-            reason = str(getattr(exc, "reason", "") or "invalid")
-            self._text_errors[turn.sid] = reason
-            logger.error(f"[ACP agy] 流式正文单位不合法 reason={reason}")
-            return
-        self._emit_units(turn, units)
-
-    def _flush_chunk_tail(self, turn: AgyTurn) -> None:
-        """工具调用到来时刷出末尾已闭合但无尾换行的完整 § 信封。"""
-        try:
-            units, turn.pending = take_closed_units(turn.pending, flush_tail=True)
-        except TextUnitsError as exc:
-            reason = str(getattr(exc, "reason", "") or "invalid")
-            self._text_errors[turn.sid] = reason
-            logger.error(f"[ACP agy] 工具边界正文单位不合法 reason={reason}")
-            return
-        if units and turn.text and not turn.text[-1].endswith("\n"):
-            turn.text.append("\n")
-        self._emit_units(turn, units)
 
     def _boundary_turn(self, sid: str, live_sid: str) -> "AgyTurn | None":
         """本次 ``user_message_chunk`` 归属哪一轮：按已提交 prompt 的轮序取最早待接管轮。"""
@@ -691,36 +646,11 @@ class AgyStdioClient:
                 return turn
         return self._latest_turn.get(sid)
 
-    def _seal_turn_remainder(self, turn: AgyTurn) -> None:
-        if not turn.pending or self._text_errors.get(turn.sid):
-            return
-        try:
-            units = split_text_units(turn.pending)
-        except TextUnitsError as exc:
-            reason = str(getattr(exc, "reason", "") or "invalid")
-            self._text_errors[turn.sid] = reason
-            logger.error(f"[ACP agy] 边界正文单位不合法 reason={reason}")
-            return
-        self._emit_units(turn, units)
-
-    def _emit_units(self, turn: AgyTurn, units: list[str]) -> None:
-        """已闭合单位按顺序交给上层；段内全文去重（跨轮同文照发）。"""
-        for unit in units:
-            if unit in turn.sent:
-                continue
-            turn.sent.append(unit)
-            hook = turn.on_unit
-            if hook is None:
-                hook = self._stream_listeners.get(turn.sid)
-            if hook is not None:
-                hook({"body": unit, "kind": "text", "should_reply": True, "_turn_seq": turn.seq})
-
     def _new_turn(
         self,
         *,
         sid: str,
         live: str,
-        on_unit=None,
         stream_here: bool,
         collect_text: bool = True,
         control: bool = False,
@@ -730,7 +660,6 @@ class AgyStdioClient:
             sid=sid,
             live=live,
             seq=self._turn_seq,
-            on_unit=on_unit,
             collect_text=collect_text,
             control=control,
         )
@@ -741,12 +670,8 @@ class AgyStdioClient:
             self._streaming_turn[live] = turn
         return turn
 
-    def _finalize_turns(self, sid: str, *, emit: bool = True) -> str:
-        """收尾本会话的全部轮：只补发各轮尚未投递的闭合单位，返回完整正文。
-
-        没有任何 ``on_unit`` 订阅（纯 JSON 独立任务）时**不做 § 校验**：正文原样
-        交给宿主 ``reply_sections`` 决定，绝不因为「不是信封」把健康轮判成失败。
-        """
+    def _finalize_turns(self, sid: str) -> str:
+        """收尾本会话的全部轮，返回完整正文（不做适配器私有 § 切分）。"""
         turns = self._turns.pop(sid, [])
         self._latest_turn.pop(sid, None)
         for live, turn in list(self._streaming_turn.items()):
@@ -766,24 +691,7 @@ class AgyStdioClient:
             if parts and not parts[-1].endswith("\n") and not chunk.startswith("\n"):
                 parts.append("\n")
             parts.append(chunk)
-        full = "".join(parts)
-        if not emit or not turns:
-            return full
-        for turn in turns:
-            if not self._has_unit_hook(turn):
-                continue
-            try:
-                units = split_text_units("".join(turn.text))
-            except TextUnitsError as exc:
-                reason = str(getattr(exc, "reason", "") or "invalid")
-                self._text_errors[sid] = reason
-                logger.error(f"[ACP agy] 终态正文单位不合法 reason={reason}")
-                break
-            self._emit_units(turn, units)
-        return full
-
-    def _has_unit_hook(self, turn: AgyTurn) -> bool:
-        return turn.on_unit is not None or turn.sid in self._stream_listeners
+        return "".join(parts)
 
     # --- prompt 提交与等待 ------------------------------------------------
 
@@ -1255,8 +1163,6 @@ class AgyStdioClient:
         for turn in self._turns.pop(sid, ()) or ():
             self._release_turn_future(turn)
         self._latest_turn.pop(sid, None)
-        self._stream_listeners.pop(sid, None)
-        self._text_errors.pop(sid, None)
         self._control_turns.pop(sid, None)
 
     def _release_turn_future(self, turn: AgyTurn) -> None:
@@ -1325,7 +1231,7 @@ class AgyStdioClient:
             allowed.add("resource")
         return allowed
 
-    async def prompt_to_completion(self, sid: str, blocks: Sequence[dict], *, on_unit=None) -> tuple[str, tuple[str, list[str]]]:
+    async def prompt_to_completion(self, sid: str, blocks: Sequence[dict]) -> tuple[str, tuple[str, list[str]]]:
         """跑一轮 prompt；返回 ``(stopReason, (正文, 图片))``，与 V1Client 的终端路径一致。"""
         if self.disconnected:
             raise ACPDisconnected("ACP disconnected before prompt")
@@ -1338,15 +1244,12 @@ class AgyStdioClient:
         except ACPRequestError:
             raise PromptNotSubmitted("ACP Agent 未声明该输入能力，或内容无效；未提交消息") from None
         control_name = self._control_command(sid, blocks)
-        turn_on_unit = on_unit or self._stream_listeners.get(sid)
         session.state = "running"
         session._tool_previews.clear()
-        self._text_errors.pop(sid, None)
         self._control_turns[sid] = control_name is not None
         turn = self._new_turn(
             sid=sid,
             live=self._live.get(sid, sid),
-            on_unit=turn_on_unit,
             stream_here=control_name is None,
             collect_text=control_name is None,
             control=control_name is not None,
@@ -1379,18 +1282,10 @@ class AgyStdioClient:
                 settled = not cancelled
             finally:
                 self._finishing.discard(sid)
-                text = self._finalize_turns(sid, emit=not failed)
-            error = self._text_errors.pop(sid, "")
+                text = self._finalize_turns(sid)
             if cancelled:
-                if error:
-                    logger.error(f"[ACP agy] 取消收尾时忽略正文单位错误 reason={error}")
                 session.state = "idle"
                 raise ACPRequestError(-32800, "ACP turn 已被取消")
-            if error:
-                # 正文单位不合法是本端解析失败，不是传输不确定：会话仍然健康，
-                # 宿主按 parse_failed 处理，不需要 /clear。
-                session.state = "idle"
-                raise TextUnitsError(error)
             if not stop_reason or stop_reason not in _STOP_REASONS:
                 # 缺失或非法终态：结果未知，绝不伪造 end_turn。
                 # 会话已被 /clear 遗忘或退役时不回插——那一代已经不需要「先 /clear」。
@@ -1405,9 +1300,6 @@ class AgyStdioClient:
             # 对端明确返回错误：结果已知，不标 uncertain；取消/退休保持 interrupted 语义。
             if session.state == "running":
                 session.state = "unknown"
-            raise
-        except TextUnitsError:
-            session.state = "idle"
             raise
         except asyncio.CancelledError:
             # prompt 已写出后才被取消：结果不可观察，必须标不确定并尽力让对端停下，
@@ -1479,7 +1371,7 @@ class AgyStdioClient:
             logger.info(f"[ACP agy] steer 跳过控制命令轮，回落正常消息链 sid={sid}")
             return False
         turn = self._new_turn(
-            sid=sid, live=latest.live, on_unit=latest.on_unit, stream_here=False,
+            sid=sid, live=latest.live, stream_here=False,
             collect_text=latest.collect_text,
         )
         latest.superseded = True
@@ -1500,12 +1392,6 @@ class AgyStdioClient:
             return False
         logger.info(f"[ACP agy] steer 已接管在跑轮 sid={sid} len={len(str(content))}")
         return True
-
-    def subscribe_units(self, sid: str, callback) -> None:
-        self._stream_listeners[sid] = callback
-
-    def unsubscribe_units(self, sid: str) -> None:
-        self._stream_listeners.pop(sid, None)
 
     def advertised_models(self, sid: str) -> list[dict]:
         session = self.sessions.get(sid)

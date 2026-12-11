@@ -16,12 +16,16 @@ import uuid
 
 from nonebot import logger
 
+from ..reply_sections import SectionStreamSplitter
 from ..session import ACP_MCP_TOKEN_PREFIX, session_manager
 from .content import prompt_blocks
 from .contract import HarnessClient, PromptNotSubmitted
 from .rpc import ACPDisconnected, ACPError, ACPRequestError, ACPTimeout
 from .session import require_absolute
 from .v2 import V2Client, _PromptFingerprints
+
+# 末尾无尾换行但已配平闭合的 § 信封空闲自动刷尾秒数（全适配器统一默认）。
+STREAM_IDLE_FLUSH_SEC: float = 1.5
 
 
 class CandidateRefusal(ACPError):
@@ -95,6 +99,81 @@ class _Turn:
     terminal_view: _Foreground | None = None
     on_tool: Callable[[str, _Foreground, dict], None] | None = None
     on_tool_boundary: Callable[[dict], None] | None = None
+    splitter: SectionStreamSplitter | None = None
+    _idle_flush_handle: asyncio.TimerHandle | None = None
+    _stream_v2_msg_id: str | None = None
+    _stream_v2_lengths: dict[str, int] = field(default_factory=dict)
+
+    def cancel_idle_flush(self) -> None:
+        handle = self._idle_flush_handle
+        if handle is not None:
+            self._idle_flush_handle = None
+            handle.cancel()
+
+    def _arm_idle_flush(self) -> None:
+        self.cancel_idle_flush()
+        if (self.splitter is None or self.done.is_set() or self.retired
+                or not self.splitter.has_flushable_tail()):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max(0.0, float(STREAM_IDLE_FLUSH_SEC))
+        self._idle_flush_handle = loop.call_later(delay, self._fire_idle_flush)
+
+    def _fire_idle_flush(self) -> None:
+        self._idle_flush_handle = None
+        if self.done.is_set() or self.retired or self.foreground_conflicts:
+            return
+        self.stream_flush_tail()
+
+    def stream_feed(self, text: str) -> None:
+        if self.splitter is None or not text:
+            return
+        self.cancel_idle_flush()
+        self.splitter.feed(text)
+        self._arm_idle_flush()
+
+    def stream_flush_tail(self) -> None:
+        if self.splitter is None:
+            return
+        self.cancel_idle_flush()
+        self.splitter.flush_tail()
+
+    def stream_reset_segment(self) -> None:
+        if self.splitter is None:
+            return
+        self.cancel_idle_flush()
+        self.splitter.reset_segment()
+
+    def stream_finalize(self) -> None:
+        self.cancel_idle_flush()
+        if self.splitter is not None:
+            self.splitter.finalize()
+
+    def _sync_v2_message(self, target: _Foreground, message_id: str) -> None:
+        if self.splitter is None or message_id not in target.messages:
+            return
+        full = ''.join(
+            block['text'] for block in target.messages[message_id]
+            if isinstance(block, dict) and block.get('type') == 'text'
+            and isinstance(block.get('text'), str)
+        )
+        prev = self._stream_v2_lengths.get(message_id, 0)
+        if len(full) <= prev:
+            return
+        if self._stream_v2_msg_id is not None and self._stream_v2_msg_id != message_id:
+            self.stream_reset_segment()
+        self._stream_v2_msg_id = message_id
+        self._stream_v2_lengths[message_id] = len(full)
+        self.stream_feed(full[prev:])
+
+    def sync_v2_foreground(self, target: _Foreground | None) -> None:
+        if self.splitter is None or target is None:
+            return
+        for message_id in tuple(target.messages):
+            self._sync_v2_message(target, message_id)
 
     @property
     def foreground_conflicts(self) -> bool:
@@ -120,6 +199,8 @@ class _Turn:
             self.matched = None
         elif self.matched.terminal is not None:
             self.done.set()
+        elif self.matched is self.foreground and not self.foreground_conflicts:
+            self.sync_v2_foreground(self.foreground)
 
     def _agent_foreground(self, message_id: str, *, first: bool) -> _Foreground | None:
         if self.done.is_set():
@@ -215,6 +296,9 @@ class _Turn:
                 target.messages[message_id] = content if isinstance(content, list) else []
             if target is not foreground:
                 return  # A patch to a completed interval is not live activity.
+            if (self.splitter is not None and not self.done.is_set()
+                    and not self.foreground_conflicts and self.matched is foreground):
+                self._sync_v2_message(foreground, message_id)
         if self.activity is not None and kind in (
             'state_update', 'agent_message', 'agent_message_chunk', 'tool_call_update', 'tool_call_content_chunk',
         ):
@@ -457,6 +541,11 @@ class Candidate:
         if turn is not None and turn.retired:
             return
         kind = event.get('sessionUpdate')
+        if (turn is not None and not turn.done.is_set() and not turn.foreground_conflicts
+                and (kind == 'tool_call' or (kind == 'tool_call_update' and event.get('status') == 'in_progress'))):
+            # 工具边界（含 tool_call_update in_progress 控制工具）先刷出无尾换行的完整 § 信封，
+            # 确保工具前正文在控制快照／批次切换之前同步落位。
+            turn.stream_flush_tail()
         if (kind in ('tool_call', 'tool_call_update')
                 and isinstance(tool_id := event.get('toolCallId'), str)
                 and turn is not None and turn.on_tool is not None
@@ -474,6 +563,13 @@ class Candidate:
                 and not turn.done.is_set() and not turn.foreground_conflicts):
             turn.on_tool_boundary(event)
         if turn is not None and turn.terminal_rpc:
+            if not turn.done.is_set() and not turn.retired:
+                if kind in ('agent_message_chunk', 'agent_message'):
+                    content = event.get('content')
+                    if isinstance(content, dict) and content.get('type') == 'text' and isinstance(content.get('text'), str):
+                        turn.stream_feed(content['text'])
+                elif kind == 'user_message_chunk':
+                    turn.stream_reset_segment()
             if not turn.done.is_set() and turn.activity is not None:
                 turn.activity()
             return
@@ -826,25 +922,22 @@ class Candidate:
             raise CandidateInterrupted('ACP session retired by Clear')
         if client.sessions[sid].state != 'idle':
             raise CandidateRefusal('候选 ACP 会话尚未空闲，未提交消息')
+        splitter = SectionStreamSplitter(on_unit) if on_unit is not None else None
         turn = _Turn(approval_callback, activity_callback, on_tool=on_tool,
-                     on_tool_boundary=on_tool_boundary)
+                     on_tool_boundary=on_tool_boundary, splitter=splitter)
         self._turns[sid] = turn
         if complete := getattr(client, 'prompt_to_completion', None):
             turn.terminal_rpc = True
-            # 适配器扩展按能力调用：只有声明了 stream_units 的传输才接收流式单位；
-            # 缺席时（标准 V1Client）基础用例照常，一行业务状态都不多。
-            extension = getattr(client, 'extension', None)
-            capabilities = getattr(extension, 'capabilities', frozenset())
-            stream = on_unit is not None and 'stream_units' in capabilities and extension is not None
-            if stream:
-                extension.subscribe_units(sid, on_unit)
             try:
-                stop, output = (await complete(sid, blocks, on_unit=on_unit) if stream
-                                else await complete(sid, blocks))
+                stop, output = await complete(sid, blocks)
                 if turn.retired or stop == 'cancelled':
                     raise CandidateInterrupted('ACP request cancelled')
                 if stop != 'end_turn':
                     raise CandidateFailed(None)
+                if turn.splitter is not None:
+                    turn.stream_finalize()
+                    if turn.splitter.tail_flushed and turn.splitter.canonical_text:
+                        output = (turn.splitter.canonical_text, output[1])
                 if on_completed is not None:
                     on_completed(sid, {'stopReason': stop}, None, None)
                 return output
@@ -853,8 +946,7 @@ class Candidate:
                     raise CandidateInterrupted('ACP request cancelled') from None
                 raise
             finally:
-                if stream:
-                    extension.unsubscribe_units(sid)
+                turn.cancel_idle_flush()
                 turn.done.set()
                 self._retire_turn_permissions(turn, close=True)
                 self._turns.pop(sid, None)
@@ -911,9 +1003,15 @@ class Candidate:
                     error = terminal.get('error')
                     output = '\n'.join(turn.matched.text_messages()) if native_command else ''
                     raise CandidateFailed(error if isinstance(error, dict) else None, output=output)
+                if turn.splitter is not None:
+                    turn.sync_v2_foreground(turn.matched)
+                    turn.stream_finalize()
                 if on_completed is not None:
                     on_completed(sid, terminal, turn.receipt_id, turn.matched)
-                return turn.matched.output()
+                raw_text, images = turn.matched.output()
+                if turn.splitter is not None and turn.splitter.canonical_text:
+                    return turn.splitter.canonical_text, images
+                return raw_text, images
             if disconnected in done:
                 raise ACPDisconnected('ACP disconnected before foreground completion')
             await self._abort(client, sid, turn)
@@ -929,6 +1027,7 @@ class Candidate:
                 await self._abort(client, sid, turn)
             raise
         finally:
+            turn.cancel_idle_flush()
             self._retire_turn_permissions(turn, close=True)
             self._turns.pop(sid, None)
             completion.cancel()

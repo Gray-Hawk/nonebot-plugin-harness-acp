@@ -790,7 +790,13 @@ def _build_stream_deliverer(
         )
         if not delivery_is_current():
             return
-        if sent:
+        files = await send_local_files(
+            bot=bot, target=target, file_paths=file_paths, adapter_name=adapter_name,
+            component_prefix=_batch_file_prefix(index), delivery=delivery,
+        )
+        if not delivery_is_current():
+            return
+        if sent or files:
             state["sent_any"] = True
             state["last_sent_at"] = monotonic()
         wrote_history = False
@@ -839,15 +845,6 @@ def _build_stream_deliverer(
                 not_final=bool((decision or {}).get("not_final")),
                 deferred_relay=deferred_relay if getattr(sent, "msg_ids", None) else None,
             )
-        files = await send_local_files(
-            bot=bot, target=target, file_paths=file_paths, adapter_name=adapter_name,
-            component_prefix=_batch_file_prefix(index), delivery=delivery,
-        )
-        if not delivery_is_current():
-            return
-        if files:
-            state["sent_any"] = True
-            state["last_sent_at"] = monotonic()
         state["outcomes"][id(decision)] = ("sent" if (sent or files) else "failed", sent)
         logger.info(
             f"[{log_tag}] 即时发送第{index}份 adapter={adapter_name} "
@@ -858,6 +855,9 @@ def _build_stream_deliverer(
     setattr(deliver, "prepare", prepare)
     setattr(deliver, "set_busy", set_busy)
     setattr(deliver, "on_drained", on_drained)
+    setattr(deliver, "interval_sec", load_chat_config().reply_segment_interval_sec)
+    setattr(deliver, "clock", lambda: monotonic())
+    setattr(deliver, "sleep", lambda seconds: asyncio.sleep(seconds))
     return deliver, state
 
 

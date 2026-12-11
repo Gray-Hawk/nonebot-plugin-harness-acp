@@ -34,11 +34,11 @@ from nonebot_plugin_harness_acp.core.acp.candidate import (
 )
 from nonebot_plugin_harness_acp.core.acp.rpc import ACPError, ACPRequestError
 from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio import (
-    CAP_MODEL_SELECT, CAP_NATIVE_COMPACT, CAP_STEER, CAP_STREAM_UNITS,
+    CAP_MODEL_SELECT, CAP_NATIVE_COMPACT, CAP_STEER,
     CAP_SYSTEM_PROMPT_APPEND, AgySession, AgyStdioClient, AgyTurn,
 )
-from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio.text_units import (
-    TextUnitsError, split_text_units, take_closed_units,
+from nonebot_plugin_harness_acp.core.reply_sections import (
+    SectionStreamSplitter, TextUnitsError, split_text_units, take_closed_units,
 )
 from nonebot_plugin_harness_acp.core.delivery_ledger import DeliveryLedger
 from nonebot_plugin_harness_acp.core.session import SessionManager
@@ -128,7 +128,7 @@ class AdapterWireTests(AgyAdapterCase):
         sid = await self.new(client, system_prompt='ADR policy')
         await wait_commands(client, sid)
         caps = client.extension.capabilities
-        self.assertTrue({CAP_STREAM_UNITS, CAP_STEER, CAP_MODEL_SELECT,
+        self.assertTrue({CAP_STEER, CAP_MODEL_SELECT,
                          CAP_NATIVE_COMPACT, CAP_SYSTEM_PROMPT_APPEND} <= caps)
         self.assertTrue(client.supports_resume and client.supports_close)
         self.assertTrue(client.supports_system_prompt)
@@ -169,11 +169,21 @@ class AdapterWireTests(AgyAdapterCase):
         self.assertNotIn('_meta', resumes[2]['params'])
 
     async def test_stream_closed_units_and_terminal_fill(self):
-        client = self.make_client('stream')
-        sid = await self.new(client)
         units = []
+        splitter = SectionStreamSplitter(units.append)
+
+        def on_update(_sid, update):
+            kind = update.get('sessionUpdate')
+            if kind in ('agent_message_chunk', 'agent_message'):
+                content = update.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text':
+                    splitter.feed(content['text'])
+
+        client = self.make_client('stream', on_update=on_update)
+        sid = await self.new(client)
         stop, output = await client.prompt_to_completion(
-            sid, [{'type': 'text', 'text': 'hi'}], on_unit=units.append)
+            sid, [{'type': 'text', 'text': 'hi'}])
+        splitter.finalize()
         self.assertEqual(stop, 'end_turn')
         # 增量只发已经闭合的单位；终态补发剩余 A3，且不重复 A1/A2。
         self.assertEqual([item['body'] for item in units], ['A1', 'A2', 'A3'])
@@ -181,36 +191,64 @@ class AdapterWireTests(AgyAdapterCase):
 
     async def test_cross_turn_same_text_is_two_deliveries(self):
         """MINOR-3：跨轮同文必须真的数到 2 次 on_unit，而不只是看帧数。"""
-        client = self.make_client('same-text')
-        sid = await self.new(client)
         units = []
+        splitter = None
+
+        def on_update(_sid, update):
+            if splitter is not None and update.get('sessionUpdate') == 'agent_message_chunk':
+                content = update.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text':
+                    splitter.feed(content['text'])
+
+        client = self.make_client('same-text', on_update=on_update)
+        sid = await self.new(client)
         for _ in range(2):
+            splitter = SectionStreamSplitter(units.append)
             stop, _ = await client.prompt_to_completion(
-                sid, [{'type': 'text', 'text': '说同一句'}], on_unit=units.append)
+                sid, [{'type': 'text', 'text': '说同一句'}])
+            splitter.finalize()
             self.assertEqual(stop, 'end_turn')
         self.assertEqual([item['body'] for item in units], ['同一句', '同一句'])
         self.assertEqual(len(self.frames('session/prompt')), 2)
 
     async def test_unclosed_tail_is_not_delivered(self):
-        client = self.make_client('tail')
-        sid = await self.new(client)
         units = []
+        splitter = SectionStreamSplitter(units.append)
+
+        def on_update(_sid, update):
+            if update.get('sessionUpdate') == 'agent_message_chunk':
+                content = update.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text':
+                    splitter.feed(content['text'])
+
+        client = self.make_client('tail', on_update=on_update)
+        sid = await self.new(client)
         stop, output = await client.prompt_to_completion(
-            sid, [{'type': 'text', 'text': 'hi'}], on_unit=units.append)
+            sid, [{'type': 'text', 'text': 'hi'}])
+        splitter.finalize()
         self.assertEqual([item['body'] for item in units], ['A'])
         self.assertEqual(output[0], '§\nA\n§\n§\nB')
 
     async def test_steer_without_boundary_keeps_current_turn_and_fabricates_nothing(self):
-        client = self.make_client('steer-no-boundary')
-        sid = await self.new(client)
         units = []
+        splitter = SectionStreamSplitter(units.append)
+
+        def on_update(_sid, update):
+            if update.get('sessionUpdate') == 'agent_message_chunk':
+                content = update.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text':
+                    splitter.feed(content['text'])
+
+        client = self.make_client('steer-no-boundary', on_update=on_update)
+        sid = await self.new(client)
         task = asyncio.create_task(client.prompt_to_completion(
-            sid, [{'type': 'text', 'text': 'A'}], on_unit=units.append))
+            sid, [{'type': 'text', 'text': 'A'}]))
         await wait_trace(self.trace, lambda rows: any(
             direction == 'client' and frame.get('method') == 'session/prompt'
             for direction, frame in rows))
         self.assertTrue(await client.steer(sid, 'B'))
         stop, output = await task
+        splitter.finalize()
         self.assertEqual(stop, 'end_turn')
         # 正文仍按当前流式轮归集：旧 RPC 结束后旧正文继续，不猜边界、不丢正文。
         self.assertIn('A3', output[0])
@@ -224,16 +262,28 @@ class AdapterWireTests(AgyAdapterCase):
         self.assertNotIn('state_update', kinds)
 
     async def test_steer_boundary_adopts_new_turn(self):
-        client = self.make_client('steer-boundary')
-        sid = await self.new(client)
         units = []
+        splitter = SectionStreamSplitter(units.append)
+
+        def on_update(_sid, update):
+            kind = update.get('sessionUpdate')
+            if kind == 'agent_message_chunk':
+                content = update.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text':
+                    splitter.feed(content['text'])
+            elif kind == 'user_message_chunk':
+                splitter.reset_segment()
+
+        client = self.make_client('steer-boundary', on_update=on_update)
+        sid = await self.new(client)
         task = asyncio.create_task(client.prompt_to_completion(
-            sid, [{'type': 'text', 'text': 'A'}], on_unit=units.append))
+            sid, [{'type': 'text', 'text': 'A'}]))
         await wait_trace(self.trace, lambda rows: any(
             direction == 'client' and frame.get('method') == 'session/prompt'
             for direction, frame in rows))
         self.assertTrue(await client.steer(sid, 'B'))
         stop, output = await task
+        splitter.finalize()
         self.assertEqual(stop, 'end_turn')
         self.assertEqual([item['body'] for item in units], ['A1', 'B1'])
         self.assertIn('B1', output[0])
@@ -242,17 +292,26 @@ class AdapterWireTests(AgyAdapterCase):
 
     async def test_consecutive_steer_b_then_c(self):
         """MINOR-3：连续两条 steer（B 再 C）也必须各自接管、不丢不合并。"""
-        client = self.make_client('steer-no-boundary')
-        sid = await self.new(client)
         units = []
+        splitter = SectionStreamSplitter(units.append)
+
+        def on_update(_sid, update):
+            if update.get('sessionUpdate') == 'agent_message_chunk':
+                content = update.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text':
+                    splitter.feed(content['text'])
+
+        client = self.make_client('steer-no-boundary', on_update=on_update)
+        sid = await self.new(client)
         task = asyncio.create_task(client.prompt_to_completion(
-            sid, [{'type': 'text', 'text': 'A'}], on_unit=units.append))
+            sid, [{'type': 'text', 'text': 'A'}]))
         await wait_trace(self.trace, lambda rows: sum(
             1 for direction, frame in rows
             if direction == 'client' and frame.get('method') == 'session/prompt') >= 1)
         self.assertTrue(await client.steer(sid, 'B'))
         self.assertTrue(await client.steer(sid, 'C'))
         stop, _ = await task
+        splitter.finalize()
         self.assertEqual(stop, 'end_turn')
         prompts = [frame['params']['prompt'][0]['text'] for frame in self.frames('session/prompt')]
         self.assertEqual(prompts, ['A', 'B', 'C'])
@@ -528,12 +587,20 @@ class AdapterWireTests(AgyAdapterCase):
 
     async def test_body_overflow_is_parse_failure_not_transport_uncertainty(self):
         """MAJOR-2：正文超限是解析失败，会话健康、不需要 /clear。"""
-        client = self.make_client('body-overflow')
-        sid = await self.new(client)
         units = []
+        splitter = SectionStreamSplitter(units.append)
+
+        def on_update(_sid, update):
+            if update.get('sessionUpdate') == 'agent_message_chunk':
+                content = update.get('content')
+                if isinstance(content, dict) and content.get('type') == 'text':
+                    splitter.feed(content['text'])
+
+        client = self.make_client('body-overflow', on_update=on_update)
+        sid = await self.new(client)
+        await client.prompt_to_completion(sid, [{'type': 'text', 'text': 'hi'}])
         with self.assertRaises(TextUnitsError):
-            await client.prompt_to_completion(
-                sid, [{'type': 'text', 'text': 'hi'}], on_unit=units.append)
+            splitter.finalize()
         self.assertNotIn(sid, client._uncertain)
         self.assertEqual(client.sessions[sid].state, 'idle')
         stop, output = await client.prompt_to_completion(sid, [{'type': 'text', 'text': '再来'}])
@@ -546,7 +613,6 @@ class AdapterWireTests(AgyAdapterCase):
         stop, output = await client.prompt_to_completion(sid, [{'type': 'text', 'text': 'extract'}])
         self.assertEqual(stop, 'end_turn')
         self.assertEqual(json.loads(output[0])['facts'][0]['text'], '用户喜欢蓝色')
-        self.assertEqual(client._text_errors, {})
 
     async def test_cancelled_after_submit_marks_uncertain_and_sends_cancel(self):
         """BLOCKER-3：prompt 已写出后被取消 → 标不确定 + best-effort session/cancel。"""
@@ -657,7 +723,8 @@ class HostTests(AgyAdapterCase):
                 session_key='local', content='hi', system_prompt='',
                 idempotency_key='k', on_unit=units.append)
             self.assertEqual(raw, '§\n你好\n§\n')
-            self.assertEqual(units, [])  # v1 基础传输没有 stream_units 能力
+            # 全局切分器对标准 V1 同样默认流式产出已闭合 § 单位；steer 仍按扩展缺席回退。
+            self.assertEqual([item['body'] for item in units], ['你好'])
             self.assertFalse(await host.candidate.steer('local', 'B'))
             prompts = client_frames(trace, 'session/prompt')
             self.assertEqual(len(prompts), 1)  # steer 零写帧
@@ -1107,21 +1174,17 @@ class CleanupTests(AgyAdapterCase):
     async def test_forget_session_during_timeout_leaves_no_residue(self):
         client = self.make_client('timeout', prompt_timeout=0.2)
         sid = await self.new(client)
-        units: list[str] = []
-        client.subscribe_units(sid, units.append)
         task = asyncio.create_task(client.prompt_to_completion(
             sid, [{'type': 'text', 'text': 'hi'}]))
         await wait_trace(self.trace, lambda rows: any(
             direction == 'client' and frame.get('method') == 'session/prompt'
             for direction, frame in rows))
-        # /clear 的 forget_session 先到：轮次、流式订阅、正文错误一起清；
+        # /clear 的 forget_session 先到：轮次与挂起 Future 一起清；
         # 随后的 ACPTimeout 收尾不得把已遗忘的 sid 回插 uncertain。
         client.forget_session(sid)
         with self.assertRaises(ACPError):
             await task
         self.assertNotIn(sid, client._uncertain)
-        self.assertEqual(client._text_errors, {})
-        self.assertEqual(client._stream_listeners, {})
         self.assertNotIn(sid, client._turns)
         self.assertNotIn(sid, client.sessions)
         self.assertNotIn(sid, client._sid_of_live)
