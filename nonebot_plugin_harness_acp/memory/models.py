@@ -22,6 +22,7 @@ __all__ = [
     "FactKind",
     "FactSource",
     "FactStatus",
+    "FactVisibility",
     "Job",
     "JobKind",
     "JobStatus",
@@ -32,6 +33,7 @@ __all__ = [
     "SummaryPage",
     "SummaryRecord",
     "SummaryStatus",
+    "coerce_visibility",
     "normalize_text",
     "sha256_raw_text",
     "sha256_text",
@@ -63,6 +65,27 @@ class FactKind(str, Enum):
     GROUP_EVENT = "group_event"
     DECISION = "decision"
     QUOTE = "quote"
+
+
+class FactVisibility(str, Enum):
+    """隐私分级：缺省 ``private``，只有显式标为 ``shareable`` 才允许跨域召回。
+
+    ``shareable`` 只表示“这条事实本身没有隐私风险”，并不自动授权跨域：
+    跨域召回还必须同时满足主人本人发言与开关打开。
+    """
+
+    PRIVATE = "private"
+    SHAREABLE = "shareable"
+
+
+def coerce_visibility(value: Any) -> str:
+    """把任意输入收敛成稳定枚举值；非法值一律回退 ``private``（保守优先）。"""
+    if isinstance(value, FactVisibility):
+        return value.value
+    try:
+        return FactVisibility(str(value)).value
+    except ValueError:
+        return FactVisibility.PRIVATE.value
 
 
 class SummaryStatus(str, Enum):
@@ -190,6 +213,7 @@ class FactDraft:
     sources: Sequence[FactSource] = ()
     valid_from: Any = None
     valid_to: Any = None
+    visibility: Any = FactVisibility.PRIVATE
     schema_version: int = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -224,6 +248,7 @@ class FactDraft:
         object.__setattr__(
             self, "valid_to", _coerce_timestamp(self.valid_to, "valid_to", end_of_day=True)
         )
+        object.__setattr__(self, "visibility", coerce_visibility(self.visibility))
         object.__setattr__(self, "schema_version", int(self.schema_version))
 
     @property
@@ -252,13 +277,23 @@ class Fact:
     indexed_at: float | None
     schema_version: int = SCHEMA_VERSION
     embedding_fingerprint: str | None = None
+    visibility: str = "private"
+    last_recalled_at: float | None = None
+    recall_count: int = 0
 
 
 @dataclass(frozen=True)
 class AddResult:
+    """写入结果。
+
+    ``capacity_blocked`` 为真表示**没有**创建新事实，而且不是去重合并：活跃事实数
+    已达容量硬上限，权威库按设计拒绝这次新增（``fact`` 因此为 ``None``）。
+    """
+
     created: bool
-    fact: Fact
+    fact: Fact | None = None
     merged_sources: tuple[str, ...] = ()
+    capacity_blocked: bool = False
 
 
 @dataclass(frozen=True)
@@ -341,6 +376,7 @@ class SearchHit:
     indexed_at: float | None
     embedding_fingerprint: str | None
     score: float = 0.0
+    visibility: str = "private"
 
 
 @dataclass(frozen=True)

@@ -48,6 +48,8 @@ class Config(BaseModel):
     agent_memory_embedding_model: str = Field("BAAI/bge-small-zh-v1.5", alias="agent_memory_embedding_model")
     agent_memory_embedding_cache_dir: str = Field("", alias="agent_memory_embedding_cache_dir")
     agent_memory_extract_model: str = Field("", alias="agent_memory_extract_model")
+    agent_memory_cross_scope_enabled: bool = Field(False, alias="agent_memory_cross_scope_enabled")
+    """AGENT_MEMORY_CROSS_SCOPE_ENABLED：允许用户跨群聊／私聊召回本人名下的 shareable 非隐私事实（默认关闭）。"""
 
     agent_mcp_enabled: bool = Field(default=False, alias="agent_mcp_enabled")
     """AGENT_MCP_ENABLED：是否启动反向 MCP server。"""

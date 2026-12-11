@@ -39,6 +39,7 @@ from .models import (
     FactKind,
     FactSource,
     FactStatus,
+    FactVisibility,
     Job,
     JobKind,
     JobStatus,
@@ -60,6 +61,16 @@ __all__ = ["MemoryStore"]
 DEFAULT_MAX_ATTEMPTS = 5
 _RETRY_BASE_SECONDS = 0.5
 _RETRY_CAP_SECONDS = 300.0
+
+#: 索引口径的硬上限：与记忆容量硬上限同值，避免重建／巡检“悄悄少写”。
+MAX_INDEXABLE_FACTS = 5000
+
+#: 事实表的增量迁移：(列名, 列定义)。老库缺列时幂等补列，不重建表、不丢数据。
+_FACT_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("visibility", "TEXT NOT NULL DEFAULT 'private'"),
+    ("last_recalled_at", "REAL"),
+    ("recall_count", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 _SCHEMA = (
     """
@@ -104,7 +115,10 @@ _SCHEMA = (
         updated_at REAL NOT NULL,
         indexed_at REAL,
         schema_version INTEGER NOT NULL,  -- 行的来源版本；库版本由 schema_meta 决定。
-        embedding_fingerprint TEXT
+        embedding_fingerprint TEXT,
+        visibility TEXT NOT NULL DEFAULT 'private',  -- private / shareable；缺省保守私有。
+        last_recalled_at REAL,                       -- 最近一次被召回的时间戳；NULL = 从未召回。
+        recall_count INTEGER NOT NULL DEFAULT 0       -- 累计召回次数；LRU 清理的辅助信号。
     )
     """,
     """
@@ -188,16 +202,37 @@ class MemoryStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             with self._lock, self._conn:
-                for statement in _SCHEMA:
-                    self._conn.execute(statement)
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
-                self._recover_jobs()
+                self._init_schema(self._conn)
         except BaseException:
             self.close()
             raise
+
+    def _init_schema(self, conn: sqlite3.Connection) -> None:
+        """建表 ＋ 老库增量迁移，然后登记库版本、恢复任务。
+
+        迁移只做 ``ALTER TABLE ... ADD COLUMN``：既保留既有行，也让“先升级代码、
+        后打开旧库”的部署路径无缝可用。缺列检查走 ``PRAGMA table_info``，重复打开
+        同一库是幂等的。
+        """
+        for statement in _SCHEMA:
+            conn.execute(statement)
+        self._add_missing_fact_columns(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+        self._recover_jobs()
+
+    @staticmethod
+    def _add_missing_fact_columns(conn: sqlite3.Connection) -> None:
+        existing = {
+            str(row["name"]) for row in conn.execute("PRAGMA table_info(facts)").fetchall()
+        }
+        for name, definition in _FACT_COLUMN_MIGRATIONS:
+            if name in existing:
+                continue
+            conn.execute(f"ALTER TABLE facts ADD COLUMN {name} {definition}")
+            logger.info("memory: facts table migrated column={}", name)
 
     # ------------------------------------------------------------- plumbing
     @property
@@ -549,6 +584,11 @@ class MemoryStore:
             indexed_at=None if row["indexed_at"] is None else float(row["indexed_at"]),
             schema_version=int(row["schema_version"]),
             embedding_fingerprint=row["embedding_fingerprint"],
+            visibility=str(row["visibility"] or "private"),
+            last_recalled_at=(
+                None if row["last_recalled_at"] is None else float(row["last_recalled_at"])
+            ),
+            recall_count=int(row["recall_count"] or 0),
         )
 
     def _evaluate_sources(
@@ -693,8 +733,20 @@ class MemoryStore:
         return None
 
     def add_fact(
-        self, draft: FactDraft, *, now: float | None = None, dedupe: bool = True
+        self,
+        draft: FactDraft,
+        *,
+        now: float | None = None,
+        dedupe: bool = True,
+        max_active: int | None = None,
     ) -> AddResult:
+        """写入一条事实。
+
+        ``max_active`` 是容量**硬上限**（默认 None = 不限制）：活跃事实数（``active``
+        且未被替代）已达上限时，只拒绝“新事实创建”。去重合并到已有活跃事实、重放
+        来源拦截、修订（``revise_fact``）、撤回与删除都不受它影响——否则满库之后连
+        纠正与清理都无法落地。
+        """
         if not isinstance(draft, FactDraft):
             raise ValueError("draft must be a FactDraft")
         stamp = float(now if now is not None else time.time())
@@ -726,6 +778,17 @@ class MemoryStore:
                         replayed["fact_id"],
                     )
                     return AddResult(created=False, fact=self._row_to_fact(replayed))
+            if max_active is not None and status is FactStatus.ACTIVE:
+                active = self._active_count(conn)
+                if active >= int(max_active):
+                    # 满库时只挡新增活跃事实：日志只带数量与上限，不含正文。
+                    logger.warning(
+                        "memory: capacity hard limit reached active={} limit={} — "
+                        "new fact refused (dedupe merge, revision, retract and delete still work)",
+                        active,
+                        int(max_active),
+                    )
+                    return AddResult(created=False, fact=None, capacity_blocked=True)
             fact = self._insert_fact(
                 conn,
                 draft,
@@ -764,8 +827,8 @@ class MemoryStore:
                 fact_id, scope, subject_id, kind, text, confidence, status, status_reason,
                 valid_from, valid_to, superseded_by, replaces_fact_id, revision,
                 content_sha256, created_at, updated_at, indexed_at, schema_version,
-                embedding_fingerprint
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, NULL)
+                embedding_fingerprint, visibility, last_recalled_at, recall_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, NULL, 0)
             """,
             (
                 fact_id,
@@ -784,6 +847,7 @@ class MemoryStore:
                 stamp,
                 stamp,
                 int(draft.schema_version or SCHEMA_VERSION),
+                draft.visibility,
             ),
         )
         conn.execute(
@@ -828,6 +892,257 @@ class MemoryStore:
                 raise MemoryStoreError(f"unknown fact: {fact_id}")
             row = conn.execute("SELECT * FROM facts WHERE fact_id = ?", (str(fact_id),)).fetchone()
         return self._row_to_fact(row)
+
+    def _active_count(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE status = ? AND superseded_by IS NULL",
+            (FactStatus.ACTIVE.value,),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def active_count(self) -> int:
+        """活跃事实数（``active`` 且未被替代）：容量水位与清理目标的唯一口径。"""
+        with self._lock:
+            return self._active_count(self._db())
+
+    def note_recalled(
+        self, fact_ids: Iterable[str], *, now: float | None = None
+    ) -> int:
+        """召回记账：只累计 ``recall_count`` 并刷新 ``last_recalled_at``。
+
+        刻意不动 ``updated_at``：那是内容/状态变化的时间轴，混进召回时间会让
+        “多久没出现”的保护判定失真。失败由调用方吞掉，召回不因此失败。
+        """
+        ids = self._unique_ids(fact_ids)
+        if not ids:
+            return 0
+        stamp = float(now if now is not None else time.time())
+        updated = 0
+        with self._lock, self._db() as conn:
+            for chunk in self._chunks(ids):
+                cursor = conn.execute(
+                    f"""
+                    UPDATE facts
+                       SET last_recalled_at = ?, recall_count = recall_count + 1
+                     WHERE fact_id IN ({",".join("?" for _ in chunk)})
+                    """,
+                    (stamp, *chunk),
+                )
+                updated += int(cursor.rowcount or 0)
+        return updated
+
+    def mark_facts_indexed_and_complete_jobs(
+        self,
+        fact_ids: Iterable[str],
+        *,
+        embedding_fingerprint: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """把一批已进索引的事实写齐 ``indexed_at``，并收口对应的 embed 任务。
+
+        全量重建（影子集合切换）之后用：索引里已经有这些向量，如果来源侧不登记，
+        ``/v1/status`` 会长期显示 ``indexed`` 偏小、``jobs.pending`` 虚高。只收口
+        ``embed`` 且 ``pending``/``running`` 的任务，绝不碰别的任务类型。
+        """
+        ids = self._unique_ids(fact_ids)
+        if not ids:
+            return 0
+        stamp = float(now if now is not None else time.time())
+        updated = 0
+        with self._lock, self._db() as conn:
+            for chunk in self._chunks(ids):
+                marks = ",".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE facts
+                       SET indexed_at = ?, updated_at = ?,
+                           embedding_fingerprint = COALESCE(?, embedding_fingerprint)
+                     WHERE fact_id IN ({marks})
+                    """,
+                    (stamp, stamp, embedding_fingerprint, *chunk),
+                )
+                updated += int(cursor.rowcount or 0)
+                conn.execute(
+                    f"""
+                    UPDATE write_jobs
+                       SET status = ?, last_error_code = NULL, next_attempt_at = NULL,
+                           updated_at = ?
+                     WHERE kind = ? AND status IN (?, ?) AND target_id IN ({marks})
+                    """,
+                    (
+                        JobStatus.DONE.value,
+                        stamp,
+                        JobKind.EMBED.value,
+                        JobStatus.PENDING.value,
+                        JobStatus.RUNNING.value,
+                        *chunk,
+                    ),
+                )
+        return updated
+
+    def oldest_active_facts(
+        self, *, limit: int = 64, now: float | None = None
+    ) -> list[Fact]:
+        """按“最久未出现”挑选活跃事实：LRU 清理的候选池。
+
+        排序键 ``COALESCE(last_recalled_at, created_at)``——从未被召回的事实按创建
+        时间参与，避免新事实被误当冷数据。``now`` 只为口径一致而接受，不参与排序。
+        """
+        size = max(1, int(limit))
+        with self._lock:
+            rows = self._db().execute(
+                """
+                SELECT * FROM facts
+                 WHERE status = ? AND superseded_by IS NULL
+                 ORDER BY COALESCE(last_recalled_at, created_at) ASC, seq ASC
+                 LIMIT ?
+                """,
+                (FactStatus.ACTIVE.value, size),
+            ).fetchall()
+        return [self._row_to_fact(row) for row in rows]
+
+    def retract_facts(
+        self,
+        fact_ids: Iterable[str],
+        *,
+        reason: Any = None,
+        now: float | None = None,
+    ) -> list[str]:
+        """批量温和退库：只改状态、保留审计行，并为每条登记向量删除任务。"""
+        ids = self._unique_ids(fact_ids)
+        if not ids:
+            return []
+        stamp = float(now if now is not None else time.time())
+        label = None if reason is None else str(reason)
+        retracted: list[str] = []
+        with self._lock, self._db() as conn:
+            for fact_id in ids:
+                cursor = conn.execute(
+                    """
+                    UPDATE facts SET status = ?, status_reason = ?, updated_at = ?
+                     WHERE fact_id = ? AND status = ?
+                    """,
+                    (FactStatus.RETRACTED.value, label, stamp, fact_id, FactStatus.ACTIVE.value),
+                )
+                if not cursor.rowcount:
+                    continue
+                self._enqueue(conn, JobKind.DELETE, fact_id, now=stamp)
+                retracted.append(fact_id)
+        if retracted:
+            logger.info(
+                "memory: facts retracted count={} reason={}", len(retracted), label or ""
+            )
+        return retracted
+
+    def purge_cold_history(
+        self,
+        *,
+        now: float | None = None,
+        history_retention_days: int = 180,
+        job_retention_days: int = 7,
+        summary_retention_days: int = 180,
+    ) -> dict[str, int]:
+        """容量清理第一步：清理冷数据与过期历史，不触碰仍在语义上有效的事实。
+
+        1. 过期（``valid_to`` 已过）的活跃事实按 ``expired_cleanup`` 温和退库：
+           它们本来就进不了召回，只是白占活跃名额；
+        2. 超过保留期的历史行（被替代／已撤回／已隔离）连同来源与 FTS 行一并删除；
+        3. 超过保留期的已完成 ``write_jobs`` 与 ``compaction_summaries`` 删除。
+
+        全部按时间戳与状态判定，日志只记数量。
+        """
+        stamp = float(now if now is not None else time.time())
+        history_cutoff = stamp - max(0, int(history_retention_days)) * 86400
+        job_cutoff = stamp - max(0, int(job_retention_days)) * 86400
+        summary_cutoff = stamp - max(0, int(summary_retention_days)) * 86400
+        report = {
+            "expired_retracted": 0,
+            "history_deleted": 0,
+            "jobs_deleted": 0,
+            "summaries_deleted": 0,
+        }
+        with self._lock, self._db() as conn:
+            expired = [
+                str(row["fact_id"])
+                for row in conn.execute(
+                    """
+                    SELECT fact_id FROM facts
+                     WHERE status = ? AND superseded_by IS NULL
+                       AND valid_to IS NOT NULL AND valid_to < ?
+                    """,
+                    (FactStatus.ACTIVE.value, stamp),
+                ).fetchall()
+            ]
+            for fact_id in expired:
+                conn.execute(
+                    """
+                    UPDATE facts SET status = ?, status_reason = ?, updated_at = ?
+                     WHERE fact_id = ? AND status = ?
+                    """,
+                    (
+                        FactStatus.RETRACTED.value,
+                        "expired_cleanup",
+                        stamp,
+                        fact_id,
+                        FactStatus.ACTIVE.value,
+                    ),
+                )
+                self._enqueue(conn, JobKind.DELETE, fact_id, now=stamp)
+                report["expired_retracted"] += 1
+            stale = [
+                str(row["fact_id"])
+                for row in conn.execute(
+                    """
+                    SELECT fact_id FROM facts
+                     WHERE (status <> ? OR superseded_by IS NOT NULL)
+                       AND updated_at < ?
+                    """,
+                    (FactStatus.ACTIVE.value, history_cutoff),
+                ).fetchall()
+            ]
+            for fact_id in stale:
+                conn.execute("DELETE FROM fact_sources WHERE fact_id = ?", (fact_id,))
+                conn.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
+                conn.execute("DELETE FROM facts WHERE fact_id = ?", (fact_id,))
+                report["history_deleted"] += 1
+            report["jobs_deleted"] = int(
+                conn.execute(
+                    "DELETE FROM write_jobs WHERE status = ? AND updated_at < ?",
+                    (JobStatus.DONE.value, job_cutoff),
+                ).rowcount
+                or 0
+            )
+            report["summaries_deleted"] = int(
+                conn.execute(
+                    "DELETE FROM compaction_summaries WHERE extract_status = ? AND captured_at < ?",
+                    (SummaryStatus.DONE.value, summary_cutoff),
+                ).rowcount
+                or 0
+            )
+        if any(report.values()):
+            logger.info(
+                "memory: cold history purged expired={} history={} jobs={} summaries={}",
+                report["expired_retracted"],
+                report["history_deleted"],
+                report["jobs_deleted"],
+                report["summaries_deleted"],
+            )
+        return report
+
+    @staticmethod
+    def _unique_ids(fact_ids: Iterable[str]) -> list[str]:
+        ids: list[str] = []
+        for raw in fact_ids:
+            name = str(raw or "").strip()
+            if name and name not in ids:
+                ids.append(name)
+        return ids
+
+    @staticmethod
+    def _chunks(ids: Sequence[str], size: int = 500):
+        step = max(1, int(size))
+        for start in range(0, len(ids), step):
+            yield list(ids[start : start + step])
 
     def activate_fact(self, fact_id: str, *, now: float | None = None) -> Fact:
         stamp = float(now if now is not None else time.time())
@@ -944,6 +1259,7 @@ class MemoryStore:
                 sources=tuple(sources) or (),
                 valid_from=old.valid_from if valid_from is None else valid_from,
                 valid_to=old.valid_to if valid_to is None else valid_to,
+                visibility=old.visibility,
             )
             normalized = self._dedupe_sources(draft.sources)
             status, reason = self._evaluate_sources(draft.scope, draft.sources)
@@ -980,6 +1296,7 @@ class MemoryStore:
         subject_id: str | None = None,
         now: float | None = None,
         limit: int = 8,
+        visibility: str | None = None,
     ) -> list[SearchHit]:
         """FTS5 trigram 检索，返回带真实相关性分数的权威回读结果。
 
@@ -1000,7 +1317,8 @@ class MemoryStore:
         with self._lock:
             try:
                 return self._search_locked(
-                    self._db(), match_terms, like_terms, domain, subject_id, ceiling, int(limit)
+                    self._db(), match_terms, like_terms, domain, subject_id, ceiling, int(limit),
+                    visibility,
                 )
             except sqlite3.Error:
                 logger.warning(
@@ -1020,19 +1338,20 @@ class MemoryStore:
         subject_id: str | None,
         ceiling: float,
         limit: int,
+        visibility: str | None = None,
     ) -> list[SearchHit]:
         ordered, raw_scores = self._fts_candidates(
-            conn, match_terms, like_terms, domain, subject_id, ceiling, limit
+            conn, match_terms, like_terms, domain, subject_id, ceiling, limit, visibility
         )
         if not ordered:
             return []
 
-        clause, clause_params = self._eligibility_clause(domain, subject_id, ceiling)
+        clause, clause_params = self._eligibility_clause(domain, subject_id, ceiling, visibility)
         params: list[Any] = list(clause_params)
         sql = f"""
             SELECT f.fact_id, f.scope, f.subject_id, f.kind, f.text, f.status,
                    f.valid_from, f.valid_to, f.superseded_by, f.revision,
-                   f.indexed_at, f.embedding_fingerprint
+                   f.indexed_at, f.embedding_fingerprint, f.visibility
               FROM facts f
              WHERE {clause}
         """
@@ -1066,12 +1385,17 @@ class MemoryStore:
                     indexed_at=None if row["indexed_at"] is None else float(row["indexed_at"]),
                     embedding_fingerprint=row["embedding_fingerprint"],
                     score=raw / scale,
+                    visibility=str(row["visibility"] or "private"),
                 )
             )
         return hits
 
     def _eligibility_clause(
-        self, domain: str, subject_id: str | None, ceiling: float
+        self,
+        domain: str,
+        subject_id: str | None,
+        ceiling: float,
+        visibility: str | None = None,
     ) -> tuple[str, list[Any]]:
         """召回资格谓词（scope／人物／状态／有效期／来源齐全），SQL 与参数同源。
 
@@ -1091,6 +1415,10 @@ class MemoryStore:
         if subject_id is not None:
             parts.append("IFNULL(f.subject_id, '') = ?")
             params.append(str(subject_id))
+        if visibility is not None:
+            # 跨域召回只允许拿到显式标为 shareable 的事实；缺省列值即 private。
+            parts.append("f.visibility = ?")
+            params.append(str(visibility))
         return " AND ".join(parts), params
 
     def _fts_candidates(
@@ -1102,6 +1430,7 @@ class MemoryStore:
         subject_id: str | None,
         ceiling: float,
         limit: int,
+        visibility: str | None = None,
     ) -> tuple[list[str], dict[str, float]]:
         """派生索引侧：产出**本范围/本人物且合格**的候选 ID 与原始相关性。
 
@@ -1111,7 +1440,7 @@ class MemoryStore:
         候选合并（回退候选排在 MATCH 候选之后）。
         """
         depth = max(int(limit) * 4, 16)
-        clause, clause_params = self._eligibility_clause(domain, subject_id, ceiling)
+        clause, clause_params = self._eligibility_clause(domain, subject_id, ceiling, visibility)
         ordered: list[str] = []
         raw_scores: dict[str, float] = {}
 
@@ -1384,7 +1713,7 @@ class MemoryStore:
 
     def iter_facts(
         self, *, scope: str | None = None, status: FactStatus | str | None = FactStatus.ACTIVE,
-        limit: int = 5000,
+        limit: int = MAX_INDEXABLE_FACTS,
     ) -> list[Fact]:
         """按范围/状态列举事实（追加的只读查询，供索引重建使用）。"""
         clauses: list[str] = []
@@ -1404,13 +1733,16 @@ class MemoryStore:
             rows = self._db().execute(sql, params).fetchall()
         return [self._row_to_fact(row) for row in rows]
 
-    def indexable_facts(self, *, limit: int = 5000) -> list[Fact]:
+    def indexable_facts(self, *, limit: int = MAX_INDEXABLE_FACTS) -> list[Fact]:
         """重建／巡检口径的合格事实：``active`` 且未被替代，**过滤在 SQL 里**。
 
         ``iter_facts`` 的 ``LIMIT`` 先截断、再在 Python 侧剔掉 superseded 行，被替代的
         行会白占名额：上限命中时既数不准合格事实，也会让重建悄悄少写。这里把
         ``status``／``superseded_by`` 谓词放进 SQL，``len(rows) == limit`` 才真的代表
         “可能还有更多”，调用方可以据此 fail-closed。
+
+        缺省上限与容量硬上限同值（``MAX_INDEXABLE_FACTS``）：活跃事实数被硬上限约束在
+        同一量级，重建因此不会静默截断；确实超出时应先清理再重建。
         """
         sql = (
             "SELECT * FROM facts WHERE status = ? AND superseded_by IS NULL "
@@ -1419,6 +1751,57 @@ class MemoryStore:
         with self._lock:
             rows = self._db().execute(sql, (FactStatus.ACTIVE.value, max(1, int(limit)))).fetchall()
         return [self._row_to_fact(row) for row in rows]
+
+    def list_shareable_scopes_for_subject(
+        self,
+        subject_id: str,
+        *,
+        domain_prefix: str,
+        exclude_scopes: Iterable[str] = (),
+        limit: int = 32,
+    ) -> list[str]:
+        """列举同一平台域下、带有该发言者 ``shareable`` 活跃事实的其它会话域。
+
+        用于跨域召回：返回集合仍受 ``subject_id`` 与 ``visibility='shareable'`` 双重收窄，
+        让上游按显式 scope 查 FTS 与向量索引，不放开任何无 scope 全局扫描。
+        """
+        subject = str(subject_id or "").strip()
+        prefix = str(domain_prefix or "").strip()
+        if not subject or not prefix:
+            return []
+        excluded = {str(item).strip() for item in exclude_scopes if str(item or "").strip()}
+        cap = max(1, int(limit))
+        sql = """
+            SELECT scope, MAX(updated_at) AS latest
+              FROM facts
+             WHERE status = ? AND superseded_by IS NULL
+               AND visibility = ?
+               AND subject_id = ?
+               AND scope LIKE ?
+             GROUP BY scope
+             ORDER BY latest DESC, scope ASC
+             LIMIT ?
+        """
+        with self._lock:
+            rows = self._db().execute(
+                sql,
+                (
+                    FactStatus.ACTIVE.value,
+                    FactVisibility.SHAREABLE.value,
+                    subject,
+                    f"{prefix}%",
+                    cap + len(excluded),
+                ),
+            ).fetchall()
+        scopes: list[str] = []
+        for row in rows:
+            scope = str(row["scope"] or "").strip()
+            if not scope or scope in excluded:
+                continue
+            scopes.append(scope)
+            if len(scopes) >= cap:
+                break
+        return scopes
 
     def recall_records(
         self,
@@ -1458,6 +1841,7 @@ class MemoryStore:
                     "kind": str(row["kind"]),
                     "text": str(row["text"]),
                     "status": str(row["status"]),
+                    "visibility": str(row["visibility"] or "private"),
                     "valid_from": row["valid_from"],
                     "valid_to": row["valid_to"],
                     "indexed_at": row["indexed_at"],

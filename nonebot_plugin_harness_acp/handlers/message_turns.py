@@ -119,6 +119,27 @@ def _memory_service():
     return memory_service
 
 
+def _cross_scope_recall_params(service, *, adapter_name, is_private, user_id, group_id, scope):
+    """跨域召回开启时，为当前发言者装配同平台域下的非隐私召回范围。
+
+    返回 ``(extra_shareable_scopes, cross_scope_subject_id)``：
+    - 开关关闭（默认）或缺少发言者 ID 时返回 ``((), None)``，保持严格单域隔离；
+    - 开关打开时，任意用户在任意群聊或私聊发言均可带入本人名下的 ``shareable`` 记忆：
+      1) 同平台域内其它群聊／私聊中 ``subject_id == f"u:{user_id}"`` 且 ``visibility == "shareable"``；
+      2) 发言者本人私聊域（若不同于当前域）中 ``visibility == "shareable"`` 且归属本人或未挂他人的事实。
+    红线由召回层二次校验与索引过滤双重锁死：任何 ``private`` 事实与他人事实一律拦截。
+    """
+    uid = str(user_id or "").strip()
+    if not uid:
+        return (), None
+    if not getattr(getattr(service, 'config', None), 'cross_scope_enabled', False):
+        return (), None
+    cross_subject = f'u:{uid}'
+    private_scope = make_scope_key(adapter_name, True, uid, None)
+    extra = (private_scope,) if private_scope and private_scope != scope else ()
+    return extra, cross_subject
+
+
 async def _recall_memory(text, *, adapter_name, is_private, user_id, group_id, natural):
     text = text.strip()
     if not natural or not text or not getattr(plugin_config, 'agent_memory_enabled', False):
@@ -127,8 +148,25 @@ async def _recall_memory(text, *, adapter_name, is_private, user_id, group_id, n
     if not service.started:
         return ''
     scope = make_scope_key(adapter_name, is_private, user_id, group_id)
+    extra, cross_subject = _cross_scope_recall_params(
+        service,
+        adapter_name=adapter_name,
+        is_private=is_private,
+        user_id=user_id,
+        group_id=group_id,
+        scope=scope,
+    )
     try:
-        block = await service.recall_block(text, scope=scope)
+        # 跨域关闭时不传额外参数：老服务替身与单域调用路径保持逐字节兼容。
+        if extra or cross_subject:
+            block = await service.recall_block(
+                text,
+                scope=scope,
+                extra_shareable_scopes=extra,
+                cross_scope_subject_id=cross_subject,
+            )
+        else:
+            block = await service.recall_block(text, scope=scope)
         return block if isinstance(block, str) else ''
     except Exception as exc:
         logger.warning(f'[ACP] Memory recall unavailable ({type(exc).__name__})')

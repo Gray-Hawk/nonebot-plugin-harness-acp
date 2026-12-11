@@ -40,6 +40,7 @@ from .extract import (
 )
 from .ingest import MemoryIngestor, SummarySource
 from .models import (
+    FactKind,
     FactSource,
     FactStatus,
     Job,
@@ -73,6 +74,11 @@ _STOP_GRACE_SECONDS = 5.0
 # 删除回执的有界容量：管理面只关心"这次删掉的向量有没有删成功"，
 # 留最近若干条的最终态足够排障，不会把进程生命周期内的所有 fact_id 存着。
 _DELETE_RECEIPT_LIMIT = 128
+# 容量分层清理：可被 LRU 温和退库的“操作性”事实种类。
+_LRU_FACT_KINDS = frozenset({FactKind.DECISION, FactKind.GROUP_EVENT})
+# 受保护的核心事实种类：平时绝不因 LRU 盲删，只在长期零出现时才允许退库。
+_PROTECTED_FACT_KINDS = frozenset({FactKind.PERSON, FactKind.PREFERENCE, FactKind.QUOTE})
+_CAPACITY_LRU_REASON = "capacity_lru_cleanup"
 
 
 class MemoryServiceError(RuntimeError):
@@ -155,6 +161,12 @@ class MemoryServiceConfig:
     ingest_page_limit: int = 20
     admin_enabled: bool = False
     max_attempts: int = 5
+    # 容量双水位：软线只触发后台整理，硬线才拒写新事实。
+    soft_cleanup_threshold: int = 4800
+    hard_capacity_limit: int = 5000
+    protected_stale_days: int = 365
+    # 跨域召回默认关闭：打开后也只在主人本人群聊发言时生效。
+    cross_scope_enabled: bool = False
 
 
 def config_from_plugin_config(plugin_config: Any) -> MemoryServiceConfig:
@@ -177,6 +189,9 @@ def config_from_plugin_config(plugin_config: Any) -> MemoryServiceConfig:
         ),
         extract_model=str(getattr(plugin_config, "agent_memory_extract_model", "") or ""),
         admin_enabled=True,
+        cross_scope_enabled=bool(
+            getattr(plugin_config, "agent_memory_cross_scope_enabled", False)
+        ),
     )
 
 
@@ -228,6 +243,9 @@ class MemoryService:
         # 进程跑久了就是无界内存；集合本身还被当成"结果"读，语义也不对。
         self._index_delete_results: OrderedDict[str, bool] = OrderedDict()
         self._pipeline: ExtractionPipeline | None = None
+        # 容量整理单飞：同一时刻只允许一个后台清理任务，避免软阈值附近反复重入。
+        self._cleanup_task: asyncio.Task | None = None
+        self._cleanup_running = False
 
     # ------------------------------------------------------------ properties
     @property
@@ -333,6 +351,7 @@ class MemoryService:
                 min_confidence=self._config.min_confidence,
                 source_resolver=source_resolver,
                 clock=self._clock,
+                max_active=self._config.hard_capacity_limit,
             )
             if self._extractor is not None
             else None
@@ -423,6 +442,15 @@ class MemoryService:
             return
         self._started = False
         self._ready = False
+        # 先收掉后台容量整理：它还会写权威库与索引，必须在关闭依赖之前停。
+        cleanup = self._cleanup_task
+        self._cleanup_task = None
+        if cleanup is not None and not cleanup.done():
+            cleanup.cancel()
+            try:
+                await cleanup
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         # 先停管理面（它也会调用本门面），再排空写队列。
         if self._admin is not None:
             try:
@@ -561,15 +589,21 @@ class MemoryService:
         scope: str,
         subject_id: str | None = None,
         policy: RecallPolicy | None = None,
+        extra_shareable_scopes: Sequence[str] = (),
+        cross_scope_subject_id: str | None = None,
     ) -> RecallResult:
         if not self._ready or self._store is None or self._embedding is None:
             return RecallResult(reason="not_ready")
         text = str(query or "").strip()
         if not text or not str(scope or "").strip():
             return RecallResult(reason="empty_query" if not text else "invalid_scope")
+        extra = tuple(
+            item for item in (str(raw or "").strip() for raw in extra_shareable_scopes) if item
+        )
+        cross_subject = str(cross_scope_subject_id or "").strip() or None
         try:
-            return await asyncio.wait_for(
-                self._recall_inner(text, str(scope), subject_id, policy),
+            result = await asyncio.wait_for(
+                self._recall_inner(text, str(scope), subject_id, policy, extra, cross_subject),
                 timeout=float(self._config.recall_timeout),
             )
         except asyncio.TimeoutError:
@@ -577,11 +611,35 @@ class MemoryService:
         except Exception as exc:  # noqa: BLE001 - 召回失败必须空置
             logger.info("memory: recall failed ({})", type(exc).__name__)
             return RecallResult(reason="error")
+        await self._note_retrieved(result)
+        return result
+
+    async def _note_retrieved(self, result: RecallResult) -> None:
+        """召回记账（LRU 清理的信号）：只记真正进了注入块的事实，失败不阻断召回。"""
+        ids = [fact.fact_id for fact in result.facts if fact.fact_id]
+        if not ids or self._store is None:
+            return
+        try:
+            await asyncio.to_thread(self._store.note_recalled, ids, now=self._clock())
+        except Exception as exc:  # noqa: BLE001 - 记账失败绝不影响召回结果
+            logger.info("memory: recall accounting skipped ({})", type(exc).__name__)
 
     async def recall_block(
-        self, query: str, *, scope: str, subject_id: str | None = None
+        self,
+        query: str,
+        *,
+        scope: str,
+        subject_id: str | None = None,
+        extra_shareable_scopes: Sequence[str] = (),
+        cross_scope_subject_id: str | None = None,
     ) -> str:
-        result = await self.recall(query, scope=scope, subject_id=subject_id)
+        result = await self.recall(
+            query,
+            scope=scope,
+            subject_id=subject_id,
+            extra_shareable_scopes=extra_shareable_scopes,
+            cross_scope_subject_id=cross_scope_subject_id,
+        )
         if not result.is_empty:
             self._last_scope = str(scope)
         return result.block
@@ -592,12 +650,57 @@ class MemoryService:
         scope: str,
         subject_id: str | None,
         policy: RecallPolicy | None,
+        extra_shareable_scopes: Sequence[str] = (),
+        cross_scope_subject_id: str | None = None,
     ) -> RecallResult:
         active = policy or self._config.recall_policy
         depth = max(1, int(active.channel_depth))
-        fts_hits = await asyncio.to_thread(
-            self._store.search, query, scope=scope, subject_id=subject_id, limit=depth
+        extras = tuple(item for item in extra_shareable_scopes if item and item != scope)
+        cross_subject = str(cross_scope_subject_id or "").strip() or None
+        # 其它群聊／私聊域：仅列举同平台域中带有当前发言者本人 shareable 事实的域。
+        subject_scopes: list[str] = []
+        if (
+            cross_subject
+            and ":" in scope
+            and (subject_id is None or subject_id == cross_subject)
+            and callable(getattr(self._store, "list_shareable_scopes_for_subject", None))
+        ):
+            domain_prefix = f"{scope.split(':', 1)[0]}:"
+            subject_scopes = await asyncio.to_thread(
+                self._store.list_shareable_scopes_for_subject,
+                cross_subject,
+                domain_prefix=domain_prefix,
+                exclude_scopes=(scope, *extras),
+            )
+        fts_hits = list(
+            await asyncio.to_thread(
+                self._store.search, query, scope=scope, subject_id=subject_id, limit=depth
+            )
         )
+        for extra_scope in extras:
+            # 本人私聊域只取 shareable：SQL 侧先收窄，绝不把 private 事实带进候选。
+            fts_hits.extend(
+                await asyncio.to_thread(
+                    self._store.search,
+                    query,
+                    scope=extra_scope,
+                    subject_id=subject_id,
+                    limit=depth,
+                    visibility="shareable",
+                )
+            )
+        for other_scope in subject_scopes:
+            # 其它群聊／私聊域必须同时锁死发言者 subject_id 与 shareable。
+            fts_hits.extend(
+                await asyncio.to_thread(
+                    self._store.search,
+                    query,
+                    scope=other_scope,
+                    subject_id=cross_subject,
+                    limit=depth,
+                    visibility="shareable",
+                )
+            )
         vector_hits: list[dict[str, Any]] = []
         degraded = ""
         if self._index is None:
@@ -608,13 +711,37 @@ class MemoryService:
             vectors = await self._embedding.embed([query])
             try:
                 # 原生查询走工作线程：exact 检索本身很快，但大盘/冷盘上仍不能占住循环。
-                vector_hits = await asyncio.to_thread(
-                    self._index.search,
-                    scope,
-                    vectors[0],
-                    limit=depth,
-                    subject_id=subject_id,
+                vector_hits = list(
+                    await asyncio.to_thread(
+                        self._index.search,
+                        scope,
+                        vectors[0],
+                        limit=depth,
+                        subject_id=subject_id,
+                    )
                 )
+                for extra_scope in extras:
+                    vector_hits.extend(
+                        await asyncio.to_thread(
+                            self._index.search,
+                            extra_scope,
+                            vectors[0],
+                            limit=depth,
+                            subject_id=subject_id,
+                            visibility="shareable",
+                        )
+                    )
+                for other_scope in subject_scopes:
+                    vector_hits.extend(
+                        await asyncio.to_thread(
+                            self._index.search,
+                            other_scope,
+                            vectors[0],
+                            limit=depth,
+                            subject_id=cross_subject,
+                            visibility="shareable",
+                        )
+                    )
             except Exception as exc:  # noqa: BLE001 - 向量区故障必须上抛，绝不退化成 FTS-only
                 self._index_failure = f"{type(exc).__name__}: {exc}"
                 logger.warning(
@@ -644,6 +771,8 @@ class MemoryService:
             ],
             subject_id=subject_id,
             policy=active,
+            extra_shareable_scopes=extras,
+            cross_scope_subject_id=cross_subject,
         )
         return replace(result, degraded=degraded) if degraded else result
 
@@ -665,7 +794,11 @@ class MemoryService:
         """按任务类型处理一批待办；每种失败都只影响自己。"""
         if not self._started:
             raise MemoryServiceError("memory service is not started")
-        return await self._submit(self._process_jobs_sync, int(limit))
+        counts = await self._submit(self._process_jobs_sync, int(limit))
+        if counts.get("done", 0) > 0:
+            # 写入之后才看水位：软阈值只触发后台整理，不改变本次写入的结果。
+            self.schedule_capacity_cleanup()
+        return counts
 
     async def drain_jobs(self, *, rounds: int = 4, limit: int = 8) -> dict[str, int]:
         """连续处理直到没有可立即取到的任务（抽取会派生嵌入任务）。"""
@@ -1026,6 +1159,192 @@ class MemoryService:
     def _delete_sync(self, fact_id: str) -> bool:
         return self._store.delete_fact(fact_id)
 
+    # ------------------------------------------------------------- capacity
+    def schedule_capacity_cleanup(self, *, exempt_scopes: Sequence[str] = ()) -> bool:
+        """写入后按软阈值决定是否排一次后台整理；单飞，返回是否真的排上。
+
+        只在事件循环线程调用。活跃事实数低于软阈值、已有任务在跑、或服务没启动时
+        直接返回 False——阈值附近的高频写入不会堆出一串清理任务。
+        """
+        if not self._started or self._store is None:
+            return False
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            return False
+        counter = getattr(self._store, "active_count", None)
+        if not callable(counter):
+            return False
+        try:
+            active = int(counter())
+        except Exception as exc:  # noqa: BLE001 - 水位读不到就不排任务
+            logger.info("memory: capacity watermark unavailable ({})", type(exc).__name__)
+            return False
+        if active < max(1, int(self._config.soft_cleanup_threshold)):
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # 没有事件循环（同步脚本）：不排后台任务
+            return False
+        task = loop.create_task(
+            self.run_capacity_cleanup(exempt_scopes=tuple(exempt_scopes or ()))
+        )
+        self._cleanup_task = task
+        task.add_done_callback(self._log_cleanup_result)
+        logger.info(
+            "memory: capacity cleanup scheduled active={} soft={}",
+            active,
+            int(self._config.soft_cleanup_threshold),
+        )
+        return True
+
+    async def wait_capacity_cleanup(self) -> None:
+        """等待当前的整理任务收尾（测试与关闭路径用）；没有任务时立即返回。"""
+        task = self._cleanup_task
+        if task is None:
+            return
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:  # 关闭时任务被取消不算失败
+            raise
+        except Exception:  # noqa: BLE001 - 整理失败不影响调用方
+            pass
+
+    @staticmethod
+    def _log_cleanup_result(task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.warning("memory: capacity cleanup failed ({})", type(error).__name__)
+
+    async def run_capacity_cleanup(
+        self, *, exempt_scopes: Sequence[str] = (), now: float | None = None
+    ) -> dict[str, Any]:
+        """分层容量整理（可直接调用，便于验证软触发／硬拦／保护／豁免）。
+
+        第一步（无损清冷数据）：过期活跃事实温和退库、超保留期的历史行与已完成
+        任务／摘要删除；第二步：``decision``／``group_event`` 按最久未召回温和退库
+        并登记向量删除；第三步：``person``／``preference``／``quote`` 平时绝不因 LRU
+        删除，只有满 ``protected_stale_days`` 零出现才可以退库，豁免域里的核心事实
+        永久保留。
+
+        全部动作在工作线程里执行（SQLite 与原生索引都不占事件循环）；整理结果按
+        数量与 ID 返回，不含正文。
+        """
+        if self._store is None:
+            raise MemoryServiceError("memory store is not available")
+        if self._cleanup_running:
+            return {"skipped": "already_running"}
+        self._cleanup_running = True
+        try:
+            report = await asyncio.to_thread(
+                self._capacity_cleanup_sync, tuple(exempt_scopes or ()), now
+            )
+            if self._started:
+                try:
+                    # 退库会登记 DELETE 任务；顺手排空，让向量索引与权威库同步收敛。
+                    await self.drain_jobs(limit=8)
+                except Exception:  # noqa: BLE001 - 索引收敛留给任务重试
+                    logger.info("memory: post-cleanup drain skipped", exc_info=True)
+            return report
+        finally:
+            self._cleanup_running = False
+
+    @staticmethod
+    def _default_master_exempt_scopes() -> set[str]:
+        """从显式 ``master_users`` 推导默认豁免私聊域，避免自动整理漏保主人核心记忆。"""
+        scopes: set[str] = set()
+        try:
+            from ..core.user_lists import load_user_lists  # noqa: PLC0415 - 避免核心层硬依赖
+
+            masters = load_user_lists().master_users or set()
+        except Exception:  # noqa: BLE001 - 独立运行或配置不可用时保守退回空集
+            return scopes
+        for raw in masters:
+            entry = str(raw or "").strip()
+            if ":" not in entry:
+                continue
+            adapter, uid = entry.split(":", 1)
+            adapter, uid = adapter.strip(), uid.strip()
+            if not adapter or not uid:
+                continue
+            key = logical_scope(adapter, is_private=True, user_id=uid, group_id=None)
+            if key:
+                scopes.add(key)
+        return scopes
+
+    def _capacity_cleanup_sync(
+        self, exempt_scopes: tuple[str, ...], now: float | None
+    ) -> dict[str, Any]:
+        stamp = float(now if now is not None else self._clock())
+        soft = max(1, int(self._config.soft_cleanup_threshold))
+        hard = max(soft, int(self._config.hard_capacity_limit))
+        stale_seconds = max(0, int(self._config.protected_stale_days)) * 86400
+        exempt = {str(scope) for scope in exempt_scopes if str(scope)}
+        exempt.update(self._default_master_exempt_scopes())
+
+        before = int(self._store.active_count())
+        purged = self._store.purge_cold_history(now=stamp)
+
+        # 整理目标：把活跃数压回软阈值以下（否则下一次写入又会立刻触发同一轮整理）。
+        target = max(0, soft - 1)
+        remaining = int(self._store.active_count())
+        excess = max(0, remaining - target)
+        retracted: list[str] = []
+        protected = 0
+        if excess:
+            # 一次取齐当前活跃池（硬上限同量级），避免最老一批全是受保护项时漏扫后续可清理项。
+            pool = self._store.oldest_active_facts(limit=max(remaining, 64), now=stamp)
+            chosen: list[str] = []
+            protected_candidates: list[Any] = []
+            # 第二步先收可 LRU 的操作性事实，确保不会先误伤超期但仍可缓退的核心事实。
+            for fact in pool:
+                if fact.kind in _LRU_FACT_KINDS:
+                    if len(chosen) < excess:
+                        chosen.append(fact.fact_id)
+                elif fact.kind in _PROTECTED_FACT_KINDS:
+                    protected_candidates.append(fact)
+            # 第三步仅在第二步仍未压回目标水位时，才按豁免域＋零出现年限兜底清理核心事实。
+            for fact in protected_candidates:
+                if len(chosen) >= excess:
+                    break
+                if fact.scope in exempt:
+                    # 豁免域（如主人私聊的核心记忆）永久保留，不参与任何 LRU。
+                    protected += 1
+                    continue
+                last_seen = fact.last_recalled_at or fact.updated_at or fact.created_at
+                if stamp - float(last_seen) < stale_seconds:
+                    protected += 1
+                    continue
+                chosen.append(fact.fact_id)
+            retracted = self._store.retract_facts(
+                chosen, reason=_CAPACITY_LRU_REASON, now=stamp
+            )
+
+        after = int(self._store.active_count())
+        report = {
+            "soft_threshold": soft,
+            "hard_limit": hard,
+            "target_active": target,
+            "active_before": before,
+            "active_after": after,
+            "expired_retracted": purged["expired_retracted"],
+            "history_deleted": purged["history_deleted"],
+            "jobs_deleted": purged["jobs_deleted"],
+            "summaries_deleted": purged["summaries_deleted"],
+            "lru_retracted": retracted,
+            "lru_protected": protected,
+        }
+        logger.info(
+            "memory: capacity cleanup active={}->{} soft={} hard={} retracted={} protected={}",
+            before,
+            after,
+            soft,
+            hard,
+            len(retracted),
+            protected,
+        )
+        return report
+
     async def reindex(self) -> dict[str, Any]:
         """从 SQLite 全量重建派生索引：影子集合写满后切换，旧集合继续只读直到切换。
 
@@ -1045,15 +1364,20 @@ class MemoryService:
         return result
 
     def _reindex_sync(self) -> dict[str, Any]:
+        from .store import MAX_INDEXABLE_FACTS  # noqa: PLC0415 - 权威库按需导入
+
         try:
             previous = str(self._index.active_collection)
         except Exception:  # noqa: BLE001 - 首次重建前没有活动集合
             previous = ""
-        facts = [
-            fact
-            for fact in self._store.iter_facts(status=FactStatus.ACTIVE)
-            if not fact.superseded_by
-        ]
+        # 上限与容量硬上限对齐；多取一条用来识别“可能还有更多”，绝不静默截断。
+        limit = max(MAX_INDEXABLE_FACTS, int(self._config.hard_capacity_limit))
+        facts = self._store.indexable_facts(limit=limit + 1)
+        if len(facts) > limit:
+            raise MemoryServiceError(
+                f"reindex refused: active facts exceed the indexable cap ({limit}); "
+                "run capacity cleanup before rebuilding"
+            )
         records = self._store.recall_records([fact.fact_id for fact in facts])
         pending = [fact for fact in facts if fact.fact_id in records]
         vectors: list[list[float]] = []
@@ -1069,8 +1393,17 @@ class MemoryService:
         written = self._index.rebuild(
             points, fingerprint=self.embedding_fingerprint, vector_size=self._config.model_dim
         )
+        # 影子集合已经原子切换：现在索引里就有这些向量，来源侧必须同步登记，
+        # 否则 /v1/status 的 indexed 会偏小、jobs.pending 会虚高。
+        indexed = self._store.mark_facts_indexed_and_complete_jobs(
+            [fact.fact_id for fact in pending],
+            embedding_fingerprint=self.embedding_fingerprint,
+            now=self._clock(),
+        )
         active = str(self._index.active_collection)
-        logger.info("memory: reindex done facts={} collection={}", written, active)
+        logger.info(
+            "memory: reindex done facts={} indexed={} collection={}", written, indexed, active
+        )
         return {
             "state": "switched",
             "scope": None,  # 全量重建：没有 scope 概念，字段保留只为回执形状稳定
@@ -1078,6 +1411,7 @@ class MemoryService:
             "active_version": active,
             "previous_version": previous,
             "facts": written,
+            "indexed": indexed,
         }
 
     async def backfill(self, *, dry_run: bool = True) -> dict[str, Any]:

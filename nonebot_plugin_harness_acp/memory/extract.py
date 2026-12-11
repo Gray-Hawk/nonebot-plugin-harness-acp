@@ -336,6 +336,9 @@ def _plan_one(index: int, raw: Any, context: ExtractionContext) -> FactPlan | Re
             sources=tuple(sources),
             valid_from=raw.get("valid_from"),
             valid_to=raw.get("valid_to"),
+            # 隐私分级：缺省/非法值一律 private（由 FactDraft 收敛），绝不因为
+            # 模型乱写就放宽到可跨域。
+            visibility=raw.get("visibility"),
         )
     except ValueError as exc:
         code = "invalid_time" if "timestamp" in str(exc) or "ISO" in str(exc) else "invalid_fact"
@@ -450,6 +453,9 @@ _EXTRACTION_PROMPT = """你是记忆抽取器。只输出 JSON，不要解释。
 - "sources"：这条事实依据的 m:id 列表，只能引用摘要里出现过的 m:id；
 - "quotes"：可选，m:id → 该消息里支持这条事实的原文片段（必须逐字出现在摘要中）；
 - "valid_from"/"valid_to"：可选，ISO 日期；
+- "visibility"：可选，private / shareable 之一，缺省 private。判断标准：
+  通用习惯、输入／操作习惯、沟通与工程原则这类没有隐私风险的个人事实可标 shareable，并同时写明该用户的 subject_id（"u:<QQ号>"）；
+  私密关系、个人隐私、只在本群成立的梗与事件一律标 private，拿不准就 private；
 - "relation"：新增写 {"type": "add"}；只有摘要明确说明“新事实替代旧事实”时才写
   {"type": "supersede", "target_fact_id": "<旧事实 ID>"}，否则一律 add。
 输出形状：{"facts": [...]}。
@@ -498,6 +504,7 @@ class ExtractionReport:
     duplicates: int = 0
     rewritten: int = 0
     superseded: int = 0
+    capacity_rejected: int = 0
     facts_written: int = 0
     quarantined: tuple[QuarantinedFact, ...] = ()
     rejected: tuple[RejectedFact, ...] = ()
@@ -517,6 +524,7 @@ class ExtractionPipeline:
         source_resolver: Callable | None = None,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
         clock: Callable[[], float] = time.time,
+        max_active: int | None = None,
     ) -> None:
         self._store = store
         self._extractor = extractor
@@ -524,6 +532,8 @@ class ExtractionPipeline:
         self._source_resolver = source_resolver
         self._min_confidence = float(min_confidence)
         self._clock = clock
+        # 容量硬上限：None = 不限制（默认），由服务层按配置注入。
+        self._max_active = max_active
 
     @staticmethod
     def _catalog(text: str, scope: str) -> dict[str, FactSource]:
@@ -534,7 +544,7 @@ class ExtractionPipeline:
         return catalog
 
     def _write(self, plan: FactPlan) -> tuple[str, str | None]:
-        """返回 (结果类型, fact_id)。结果类型：created/duplicate/revised/conflict。"""
+        """返回 (结果类型, fact_id)。结果类型：created/duplicate/revised/conflict/blocked。"""
         draft = plan.draft
         if plan.quarantine_reason is None and plan.relation == "supersede" and plan.target_fact_id:
             target = self._store.get_fact(plan.target_fact_id)
@@ -557,13 +567,24 @@ class ExtractionPipeline:
                 )
                 return "revised", result.fact.fact_id
             # 目标不存在/跨域/已失效：保留独立事实，等人工纠正，绝不语义覆盖。
-            added = self._store.add_fact(draft)
-            return ("created" if added.created else "duplicate"), added.fact.fact_id
+            added = self._store.add_fact(draft, max_active=self._max_active)
+            return self._add_outcome(added)
 
-        added = self._store.add_fact(draft)
-        if added.created:
-            return "created", added.fact.fact_id
-        return "duplicate", added.fact.fact_id
+        added = self._store.add_fact(draft, max_active=self._max_active)
+        return self._add_outcome(added)
+
+    @staticmethod
+    def _add_outcome(added: Any) -> tuple[str, str | None]:
+        """把权威库的写入结果翻译成抽取报告口径。
+
+        容量硬上限拒写（``capacity_blocked``）必须与“重复／已存在”区分开，否则
+        报告会把一次真实的丢弃说成幂等命中；这里既不重试也不伪装成功。
+        """
+        if getattr(added, "capacity_blocked", False):
+            return "blocked", None
+        fact = getattr(added, "fact", None)
+        fact_id = None if fact is None else fact.fact_id
+        return ("created" if added.created else "duplicate"), fact_id
 
     async def process(
         self,
@@ -615,7 +636,7 @@ class ExtractionPipeline:
             self._fail(summary, exc.code)
             raise
 
-        created = duplicates = rewritten = superseded = 0
+        created = duplicates = rewritten = superseded = capacity_rejected = 0
         quarantined: list[QuarantinedFact] = []
         conflict_candidates: list[str] = []
         for fact_plan in plan.facts:
@@ -627,6 +648,9 @@ class ExtractionPipeline:
             elif outcome == "revised":
                 rewritten += 1
                 superseded += 1
+            elif outcome == "blocked":
+                # 容量硬上限拒写：既不是重复也不是失败，单独计数交给运维看。
+                capacity_rejected += 1
             if fact_plan.quarantine_reason:
                 quarantined.append(
                     QuarantinedFact(
@@ -656,6 +680,7 @@ class ExtractionPipeline:
             duplicates=duplicates,
             rewritten=rewritten,
             superseded=superseded,
+            capacity_rejected=capacity_rejected,
             facts_written=len(plan.facts),
             quarantined=tuple(quarantined),
             rejected=plan.rejected,

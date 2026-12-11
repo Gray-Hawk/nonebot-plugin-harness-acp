@@ -77,6 +77,7 @@ class FactRecord:
     sources: tuple[SourceRecord, ...] = ()
     kind: str = "person_fact"
     status: str = "active"
+    visibility: str = "private"
     valid_from: Any = None
     valid_to: Any = None
     indexed_at: Any = None
@@ -307,8 +308,25 @@ def _reject_reason(
     channels: Mapping[str, Any],
     now: datetime,
     subject_id: str | None = None,
+    extra_shareable_scopes: Sequence[str] = (),
+    cross_scope_subject_id: str | None = None,
 ) -> str | None:
-    """二次过滤：状态、scope、人物、来源、有效期、索引可见性。返回剔除原因或 None。"""
+    """二次过滤：状态、scope、可见性、人物、来源、有效期、索引可见性。
+
+    返回剔除原因或 None。scope 判定是**唯一一次**跨域放行点：
+
+    * 命中事实的 ``scope`` 与当前逻辑域一致 —— 正常单域召回；
+    * 跨域事实时，**红线**为 ``visibility == "shareable"``（``private`` 零例外）；
+      同时必须归属发言者本人：
+      - 来自 ``extra_shareable_scopes``（如本人私聊域）：允许 ``subject_id`` 为本人或留空，
+        但若显式挂在他人名下则拦截；
+      - 来自同平台域的其它群聊／私聊域：必须提供 ``cross_scope_subject_id`` 且
+        ``fact.subject_id == cross_scope_subject_id``；
+    * 其余一律剔除（``scope_mismatch`` / ``visibility_not_shareable`` / ``subject_mismatch``）。
+
+    跨域放行之后，来源归属仍按**事实自身 scope**校验，所以跨出来的只是
+    “同一条事实在同域内证据齐全”的记录，不是半条跨域拼装的记录。
+    """
     if fact_id not in facts:
         return "unknown_fact"
     raw = _as_mapping_or_record(facts[fact_id])
@@ -317,14 +335,34 @@ def _reject_reason(
     if not text:
         return "empty_text"
 
-    # 索引命中的 scope 与当前逻辑域不一致：旧索引或跨域写入，直接剔除。
-    hit_scopes = channels.get("vector_scopes", {}).get(fact_id, ())
-    for hit_scope in hit_scopes:
-        if hit_scope and hit_scope != scope:
+    fact_scope = str(_field(raw, "scope") or "")
+    shareable_scopes = {str(item) for item in extra_shareable_scopes or () if str(item)}
+    cross_subject = str(cross_scope_subject_id or "").strip()
+    cross_scope = fact_scope != scope
+    if cross_scope:
+        if fact_scope in shareable_scopes:
+            if str(_field(raw, "visibility") or "private") != "shareable":
+                return "visibility_not_shareable"
+            fact_subject = str(_field(raw, "subject_id") or "")
+            if cross_subject and fact_subject and fact_subject != cross_subject:
+                return "subject_mismatch"
+        elif cross_subject:
+            domain = scope.split(":", 1)[0] if ":" in scope else ""
+            if not domain or not fact_scope.startswith(f"{domain}:"):
+                return "scope_mismatch"
+            if str(_field(raw, "visibility") or "private") != "shareable":
+                return "visibility_not_shareable"
+            if str(_field(raw, "subject_id") or "") != cross_subject:
+                return "subject_mismatch"
+        else:
             return "scope_mismatch"
 
-    if str(_field(raw, "scope") or "") != scope:
-        return "scope_mismatch"
+    # 索引命中的 scope 必须与事实自身 scope 一致：跨域候选也只有在它就是
+    # 那条 shareable 事实时才算数，别的域的高排名向量一律剔除。
+    hit_scopes = channels.get("vector_scopes", {}).get(fact_id, ())
+    for hit_scope in hit_scopes:
+        if hit_scope and hit_scope != fact_scope:
+            return "scope_mismatch"
 
     # 调用方已知目标人物时才过滤；召回层不猜测查询目标，人物过滤两种通道都要生效。
     if subject_id is not None and str(_field(raw, "subject_id") or "") != subject_id:
@@ -354,7 +392,8 @@ def _reject_reason(
         if _blank(_field(source, "message_id")):
             return "source_incomplete"
     for source in sources:
-        if str(_field(source, "scope") or "") != scope:
+        # 来源永远跟着事实自己的域：跨域事实的证据也必须来自它自己的域。
+        if str(_field(source, "scope") or "") != fact_scope:
             return "source_scope_mismatch"
 
     if _blank(_field(raw, "indexed_at")):
@@ -453,6 +492,8 @@ def _recall_inner(
     policy: RecallPolicy,
     now: datetime,
     subject_id: str | None = None,
+    extra_shareable_scopes: Sequence[str] = (),
+    cross_scope_subject_id: str | None = None,
 ) -> RecallResult:
     if policy.top_k <= 0:
         return RecallResult(reason="disabled")
@@ -473,7 +514,16 @@ def _recall_inner(
     # ---- 二次状态过滤：所有命中都要回读权威记录，任何一条不合格只剔除自己 ----
     survivors: list[RecalledFact] = []
     for fact_id in sorted(fused, key=lambda fid: (-fused[fid], fid)):
-        reason = _reject_reason(fact_id, scope, facts, channels, now, subject_id)
+        reason = _reject_reason(
+            fact_id,
+            scope,
+            facts,
+            channels,
+            now,
+            subject_id,
+            extra_shareable_scopes,
+            cross_scope_subject_id,
+        )
         if reason is not None:
             dropped.append(DroppedFact(fact_id=fact_id, reason=reason))
             continue
@@ -533,11 +583,18 @@ def recall(
     policy: RecallPolicy | None = None,
     now: datetime | None = None,
     subject_id: str | None = None,
+    extra_shareable_scopes: Sequence[str] = (),
+    cross_scope_subject_id: str | None = None,
 ) -> RecallResult:
     """召回入口。任何异常都收敛为空结果，绝不影响聊天主流程。
 
     ``subject_id`` 只在调用方已经知道目标人物时传入；人物过滤会同时作用于
     索引查询结果与 SQLite 回读记录，不在这里猜查询目标。
+
+    ``extra_shareable_scopes`` 与 ``cross_scope_subject_id`` 共同构成跨域放行条件：
+    跨域事实的红线是 ``visibility == "shareable"`` 且来源与事实同域；来自本人私聊域
+    时允许 ``subject_id`` 为本人或留空，来自同平台域其它群／私聊时必须严格匹配
+    ``cross_scope_subject_id``。两者缺省时与单域硬隔离完全一致。
     """
     active_policy = policy or DEFAULT_POLICY
     moment = now or datetime.now(tz=timezone.utc)
@@ -552,6 +609,8 @@ def recall(
             active_policy,
             moment,
             target,
+            tuple(extra_shareable_scopes or ()),
+            cross_scope_subject_id,
         )
     except Exception:  # noqa: BLE001 - 召回失败必须空置
         return RecallResult(reason="error")

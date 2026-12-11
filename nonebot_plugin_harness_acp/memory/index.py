@@ -543,6 +543,9 @@ class FactIndex:
             "valid_to": fact.get("valid_to"),
             "content_sha256": str(fact.get("content_sha256") or ""),
             "embedding_fingerprint": str(fact.get("embedding_fingerprint") or ""),
+            # 隐私分级随向量一起落 payload：跨域召回要在索引侧就能先收窄，
+            # 不能只靠回读 SQLite 时的二次过滤。
+            "visibility": str(fact.get("visibility") or "private"),
         }
 
     def _point(self, fact: Mapping[str, Any], vector: Sequence[float], vector_size: int) -> Any:
@@ -605,13 +608,23 @@ class FactIndex:
         return edge.SearchParams(exact=True, hnsw_ef=None)
 
     def _build_request(
-        self, scope: str, vector: Sequence[float], limit: int, subject_id: str | None
+        self,
+        scope: str,
+        vector: Sequence[float],
+        limit: int,
+        subject_id: str | None,
+        visibility: str | None = None,
     ) -> Any:
         edge = _load_edge()
         conditions = [edge.FieldCondition(key="scope", match=edge.MatchValue(value=scope))]
         if subject_id is not None:
             conditions.append(
                 edge.FieldCondition(key="subject_id", match=edge.MatchValue(value=str(subject_id)))
+            )
+        if visibility is not None:
+            # 跨域召回：索引侧先按 visibility 收窄，绝不把 private 点送进候选池。
+            conditions.append(
+                edge.FieldCondition(key="visibility", match=edge.MatchValue(value=str(visibility)))
             )
         return edge.QueryRequest(
             query=edge.Query.Nearest([float(value) for value in vector], using=_VECTOR_NAME),
@@ -634,11 +647,12 @@ class FactIndex:
         limit: int = 8,
         min_score: float = 0.0,
         subject_id: str | None = None,
+        visibility: str | None = None,
     ) -> list[dict[str, Any]]:
         """精确检索。返回 payload，其中 ``score`` 是 cosine 相似度。
 
-        ``subject_id`` 由调用方在已知目标人物时传入（设计 §6.2 人物过滤的索引侧）；
-        索引不猜查询目标。人物过滤同时要在 SQLite 回读后复核。
+        ``subject_id`` 与 ``visibility`` 都由调用方按需传入（设计 §6.2 的索引侧收窄）；
+        索引不猜查询目标。两者在 SQLite 回读后仍要复核，索引过滤只是第一道闸。
         """
         name = str(scope or "").strip()
         if not name:
@@ -656,7 +670,7 @@ class FactIndex:
             generation = self._require_generation()
             generation.readers += 1
         try:
-            request = self._build_request(name, query_vector, int(limit), subject_id)
+            request = self._build_request(name, query_vector, int(limit), subject_id, visibility)
             try:
                 points = list(self._run_search(generation, request))
             except Exception as exc:  # noqa: BLE001 - 查询失败即空置
