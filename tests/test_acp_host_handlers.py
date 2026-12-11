@@ -17,6 +17,7 @@ from tests.test_acp_permission_retirement import request_permission
 from tests.test_acp_v2_wire import answer, handshake, peer, update
 from nonebot_plugin_harness_acp import config, mcp
 from nonebot_plugin_harness_acp.core import approvals, task_notes
+from nonebot_plugin_harness_acp.core.fault_breaker import group_fault_breaker
 from nonebot_plugin_harness_acp.core.bg_tasks import _bg_tasks
 from nonebot_plugin_harness_acp.core import acp_client as client
 from nonebot_plugin_harness_acp.core.chat_config import ChatConfig
@@ -54,6 +55,8 @@ class HostHandlerTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.stack.enter_context(patch.multiple(relay, _chain_counts={}, _chain_touched={}))
         self.stack.enter_context(patch.object(approvals, '_pending', {}))
+        group_fault_breaker.reset()
+        self.stack.callback(group_fault_breaker.reset)
         self.sent = []
         self.bot = SimpleNamespace(self_id='99', adapter=SimpleNamespace(get_name=lambda: 'OneBot V11'))
 

@@ -30,8 +30,10 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 from typing import Any, Callable, Mapping, Sequence
 
 from nonebot import logger
@@ -270,6 +272,8 @@ class AgyStdioClient:
         self.on_attachment_retired = on_attachment_retired
 
         self._proc: asyncio.subprocess.Process | None = None
+        self._binary_stat: tuple[int, int] | None = None
+        self._preserve_mcp_sid: str | None = None
         self._reader_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._pending: dict[int, asyncio.Future] = {}
@@ -387,51 +391,138 @@ class AgyStdioClient:
             raise ACPDisconnected(f"ACP 沙箱工作区准备失败: {exc}") from exc
         return env
 
+    @staticmethod
+    def _resolve_binary_stat(cli_path: str) -> tuple[int, int] | None:
+        """读取 CLI 可执行文件当前磁盘 (st_dev, st_ino)，用于识别后台原地热更新。"""
+        raw = str(cli_path or "").strip()
+        if not raw:
+            return None
+        resolved = raw if ("/" in raw or "\\" in raw) else shutil.which(raw)
+        if not resolved:
+            return None
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            return None
+        return (int(st.st_dev), int(st.st_ino))
+
+    def _is_proc_binary_stale(self) -> bool:
+        """检测常驻子进程是否仍挂在已删除的旧二进制上（Linux /proc/exe 或磁盘 inode 变化）。"""
+        proc = self._proc
+        if proc is None or proc.returncode is not None:
+            return False
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+                if exe.endswith(" (deleted)"):
+                    return True
+            except OSError:
+                pass
+        if self._binary_stat is not None:
+            current = self._resolve_binary_stat(self._cli_path)
+            if current is not None and current != self._binary_stat:
+                return True
+        return False
+
+    @staticmethod
+    def _is_stale_worker_spawn_error(exc: ACPRequestError) -> bool:
+        """命中 AGY 常驻进程因旧二进制被热更新删除而无法拉起 worker 的特征错误。"""
+        if exc.code != -32603:
+            return False
+        msg = str(exc).lower()
+        return "starting worker" in msg and "fork/exec" in msg and "no such file or directory" in msg
+
+    def _has_other_running_work(self, *, exclude_sid: str | None = None) -> bool:
+        """是否有其他会话正在执行轮次；有在跑轮次时禁止强杀常驻主进程。"""
+        for sid, turns in self._turns.items():
+            if sid != exclude_sid and turns:
+                return True
+        for sid, session in self.sessions.items():
+            if sid != exclude_sid and session.state == "running":
+                return True
+        return False
+
+    async def _restart_stale_process(
+        self,
+        *,
+        stale_proc: asyncio.subprocess.Process | None,
+        keep_sid: str | None = None,
+        reason: str,
+    ) -> bool:
+        """仅在无其他活跃在跑轮次时重启悬空主进程；若已被并发协程替换则直接复用。"""
+        async with self._start_lock:
+            if self._closed:
+                return False
+            # 并发握手可能已把同一个悬空进程换新：直接复用新进程，不重复重启。
+            if stale_proc is not None and self._proc is not None and self._proc is not stale_proc and self._proc.returncode is None:
+                return True
+            if self._has_other_running_work(exclude_sid=keep_sid):
+                logger.warning(
+                    f"[ACP agy] 检测到二进制悬空（{reason}），但存在其他在跑轮次，暂不重启常驻进程"
+                )
+                return False
+            logger.warning(
+                f"[ACP agy] 检测到二进制已更新/悬空（{reason}），当前无其他在跑轮次，自动重启常驻 agy acp 进程"
+            )
+            await self._terminate_process(keep_sid=keep_sid)
+            for sid, session in self.sessions.items():
+                if sid != keep_sid:
+                    session.state = "unknown"
+            await self._start_locked()
+            return True
+
+    async def _start_locked(self) -> None:
+        if self._proc is not None and self._proc.returncode is None:
+            return
+        self._workspace.mkdir(parents=True, exist_ok=True)
+        argv = [self._cli_path, *sandbox.build_acp_args(self._effective_cli_args, self._agent)]
+        env = self._prepare_sandbox_env()
+        binary_stat = self._resolve_binary_stat(self._cli_path)
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(self._workspace),
+                env=env,
+                limit=_MAX_FRAME,
+            )
+        except (OSError, ValueError) as exc:
+            self._proc = None
+            self._binary_stat = None
+            raise ACPDisconnected(f"无法启动 {self._cli_path}: {exc}") from exc
+        self._binary_stat = binary_stat
+        self._closed = False
+        self._closing = False
+        self._disconnected = asyncio.Event()
+        self._reader_task = asyncio.create_task(self._reader_loop())
+        self._stderr_task = asyncio.create_task(self._stderr_loop())
+        logger.info(f"[ACP agy] ACP 进程已启动 pid={self._proc.pid} workspace={self._workspace}")
+        try:
+            hello = await self._rpc(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": False, "writeTextFile": False},
+                        "terminal": False,
+                    },
+                    "clientInfo": dict(CLIENT_INFO),
+                },
+                ensure=False,
+            )
+        except BaseException:
+            await self._terminate_process()
+            raise
+        self.agent_capabilities = hello.get("agentCapabilities", {}) if isinstance(hello, dict) else {}
+        self.agent_info = hello.get("agentInfo") if isinstance(hello, dict) else None
+        self.extension = AgyExtension(self._declared_capabilities(), self._declared_limitations(), self)
+
     async def _ensure_started(self) -> None:
         async with self._start_lock:
-            if self._proc is not None and self._proc.returncode is None:
-                return
-            self._workspace.mkdir(parents=True, exist_ok=True)
-            argv = [self._cli_path, *sandbox.build_acp_args(self._effective_cli_args, self._agent)]
-            env = self._prepare_sandbox_env()
-            try:
-                self._proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=str(self._workspace),
-                    env=env,
-                    limit=_MAX_FRAME,
-                )
-            except (OSError, ValueError) as exc:
-                self._proc = None
-                raise ACPDisconnected(f"无法启动 {self._cli_path}: {exc}") from exc
-            self._closed = False
-            self._closing = False
-            self._disconnected = asyncio.Event()
-            self._reader_task = asyncio.create_task(self._reader_loop())
-            self._stderr_task = asyncio.create_task(self._stderr_loop())
-            logger.info(f"[ACP agy] ACP 进程已启动 pid={self._proc.pid} workspace={self._workspace}")
-            try:
-                hello = await self._rpc(
-                    "initialize",
-                    {
-                        "protocolVersion": 1,
-                        "clientCapabilities": {
-                            "fs": {"readTextFile": False, "writeTextFile": False},
-                            "terminal": False,
-                        },
-                        "clientInfo": dict(CLIENT_INFO),
-                    },
-                    ensure=False,
-                )
-            except BaseException:
-                await self._terminate_process()
-                raise
-            self.agent_capabilities = hello.get("agentCapabilities", {}) if isinstance(hello, dict) else {}
-            self.agent_info = hello.get("agentInfo") if isinstance(hello, dict) else None
-            self.extension = AgyExtension(self._declared_capabilities(), self._declared_limitations(), self)
+            await self._start_locked()
 
     async def _stderr_loop(self) -> None:
         proc = self._proc
@@ -477,9 +568,10 @@ class AgyStdioClient:
             self._disconnected.set()
             for session in self.sessions.values():
                 session.state = "unknown"
-            # 断线即吊销：死连接上的 NB MCP 凭据不允许继续有效。
+            # 断线即吊销：死连接上的 NB MCP 凭据不允许继续有效（热更新自愈保活项除外）。
             for sid in tuple(self.sessions):
-                self._retire_attachment(sid)
+                if sid != self._preserve_mcp_sid:
+                    self._retire_attachment(sid)
             if self._closing:
                 logger.debug(f"[ACP agy] ACP 进程已关闭 code={code}")
             else:
@@ -1048,8 +1140,18 @@ class AgyStdioClient:
 
     async def new_session(self, cwd: str, *, system_prompt: str = '', mcp_bearer: str | None = None) -> str:
         require_absolute(cwd)
+        if self._is_proc_binary_stale():
+            await self._restart_stale_process(stale_proc=self._proc, reason="binary_stale")
         await self._ensure_started()
-        live, _result, text, _session = await self._create_live_session(cwd, system_prompt, mcp_bearer)
+        proc_before = self._proc
+        try:
+            live, _result, text, _session = await self._create_live_session(cwd, system_prompt, mcp_bearer)
+        except ACPRequestError as exc:
+            if not self._is_stale_worker_spawn_error(exc):
+                raise
+            if not await self._restart_stale_process(stale_proc=proc_before, reason="worker_spawn_enoent"):
+                raise
+            live, _result, text, _session = await self._create_live_session(cwd, system_prompt, mcp_bearer)
         sid = live
         self._hashes[sid] = system_prompt_hash(text) if text else ''
         self._cwds[sid] = cwd
@@ -1066,6 +1168,8 @@ class AgyStdioClient:
         重建后的 live id；调用方据此更新自己的映射（不留旧死 sid）。
         """
         require_absolute(cwd)
+        if self._is_proc_binary_stale():
+            await self._restart_stale_process(stale_proc=self._proc, reason="binary_stale")
         await self._ensure_started()
         session = self.sessions.get(sid)
         if session is not None and session.state == "running":
@@ -1105,8 +1209,16 @@ class AgyStdioClient:
             session_obj.state = "idle"
             attached["session"] = session_obj
 
+        proc_before = self._proc
         try:
-            result = await self._rpc("session/resume", params, on_result=attach)
+            try:
+                result = await self._rpc("session/resume", params, on_result=attach)
+            except ACPRequestError as exc:
+                if not self._is_stale_worker_spawn_error(exc):
+                    raise
+                if not await self._restart_stale_process(stale_proc=proc_before, reason="worker_spawn_enoent"):
+                    raise
+                result = await self._rpc("session/resume", params, on_result=attach)
         except ACPRequestError as exc:
             if exc.code != -32602:
                 raise
@@ -1428,7 +1540,21 @@ class AgyStdioClient:
             session_obj.state = "idle"
 
         try:
-            await self._rpc("session/resume", params, on_result=reattach)
+            if self._is_proc_binary_stale():
+                await self._restart_stale_process(
+                    stale_proc=self._proc, keep_sid=sid, reason="binary_stale_after_compact"
+                )
+            proc_before = self._proc
+            try:
+                await self._rpc("session/resume", params, on_result=reattach)
+            except ACPRequestError as exc:
+                if not self._is_stale_worker_spawn_error(exc):
+                    raise
+                if not await self._restart_stale_process(
+                    stale_proc=proc_before, keep_sid=sid, reason="worker_spawn_enoent_after_compact"
+                ):
+                    raise
+                await self._rpc("session/resume", params, on_result=reattach)
             if self._model and self.advertised_models(sid):
                 self._check_model(sid, self._model)
                 current = next((item.get("modelId") for item in self.advertised_models(sid)
@@ -1668,47 +1794,54 @@ class AgyStdioClient:
 
     # --- 收尾 -------------------------------------------------------------
 
-    async def _terminate_process(self) -> None:
+    async def _terminate_process(self, *, keep_sid: str | None = None) -> None:
         proc = self._proc
         self._proc = None
+        self._binary_stat = None
         self._closing = True
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except TimeoutError:
+        prev_preserve = self._preserve_mcp_sid
+        self._preserve_mcp_sid = keep_sid
+        try:
+            if proc is not None and proc.returncode is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
                 except ProcessLookupError:
                     pass
-                await proc.wait()
-        for task in (self._reader_task, self._stderr_task):
-            if task is not None and not task.done():
-                task.cancel()
                 try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
-        self._reader_task = None
-        self._stderr_task = None
-        self._fail_pending(ACPDisconnected("agy acp 进程已关闭"))
-        self._retired_all()
-        tasks = [task for task in self._permission_tasks if not task.done()]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            # 取消后必须收尾，否则停机时会留 pending task 告警。
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._permission_tasks.clear()
-        self._disconnected.set()
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+            for task in (self._reader_task, self._stderr_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            self._reader_task = None
+            self._stderr_task = None
+            self._fail_pending(ACPDisconnected("agy acp 进程已关闭"))
+            self._retired_all(keep_sid=keep_sid)
+            tasks = [task for task in self._permission_tasks if not task.done()]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                # 取消后必须收尾，否则停机时会留 pending task 告警。
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._permission_tasks.clear()
+            self._disconnected.set()
+        finally:
+            self._preserve_mcp_sid = prev_preserve
 
-    def _retired_all(self) -> None:
+    def _retired_all(self, *, keep_sid: str | None = None) -> None:
         """停机时把每个会话的凭据一起吊销（不留下比连接更长寿的 token）。"""
         for sid in tuple(self.sessions):
-            self._retire_attachment(sid)
+            if sid != keep_sid:
+                self._retire_attachment(sid)
 
     async def close(self) -> None:
         if self._closed:

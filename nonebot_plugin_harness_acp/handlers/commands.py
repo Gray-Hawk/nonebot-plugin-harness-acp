@@ -27,6 +27,7 @@ from ..core.approvals import acknowledge as approvals_acknowledge
 from ..core.approvals import answer_lock as approvals_answer_lock
 from ..core import platform_compat
 from ..core.chat_config import idle_actions_enabled, load_chat_config
+from ..core.fault_breaker import group_fault_breaker
 from ..core.sticker_library import default_sticker_library
 from ..core.config_reload import reload_runtime_config
 from ..core.misc_config import load_misc_config, startup_command_prefix
@@ -394,6 +395,7 @@ def build_help_text(
     if is_admin:
         # 管理员才看见运行时状态命令,普通用户视角下此命令"不存在"
         lines.append(f"{_cl('acp-status')}：查看插件运行时状态（管理员）")
+        lines.append(f"{_cl('resume-groups')}：手动解除群聊故障熔断（管理员）")
         lines.append(f"{_cl('stop')}：取消当前会话正在执行的 ACP 回合（管理员）")
         lines.append(f"{_cl('reload-config')}：手动重载配置与表情库（管理员）")
 
@@ -503,6 +505,7 @@ def build_status_lines(now_ms: int) -> list[str]:
         "🔍 ACP 聊天桥状态",
         f"MCP: {mcp_line}",
         f"active_session: {active_line}",
+        f"group_fault_breaker: {group_fault_breaker.status_summary()}",
         "",
         f"📊 ActiveSessions: {active_count} 个活跃",
     ]
@@ -651,3 +654,25 @@ async def handle_approve(bot: Bot, event: Event, matcher: Matcher, args: alconna
         ).send(target=target, bot=bot)
     else:
         await alconna.UniMessage(f"审批 #{entry.approval_id} 应答失败: {msg}(可能已超时或已被应答;条目保留,可重试)").send(target=target, bot=bot)
+
+
+# --- /resume-groups（手动解除群聊故障熔断） ---
+resume_groups_command = _on_bridge_command("resume-groups")
+
+
+@resume_groups_command.handle()
+async def handle_resume_groups(bot: Bot, event: Event, matcher: Matcher):
+    """手动解除上游故障触发的群聊激活熔断。"""
+    target = alconna.get_target()
+    if not check_isolation(event, target):
+        matcher.skip()
+    adapter_name = get_adapter_name(target)
+    user_id = event.get_user_id() or ""
+    if not _is_admin(adapter_name, user_id):
+        logger.debug(f"[ACP] /resume-groups silent skip for {adapter_name}:{user_id}")
+        return
+    if group_fault_breaker.reset():
+        logger.info(f"[ACP fault] 管理员手动解除群聊故障熔断 by {adapter_name}:{user_id}")
+        await alconna.UniMessage("已手动解除群聊故障熔断，群聊激活已恢复。").send(target=target, bot=bot)
+    else:
+        await alconna.UniMessage("当前群聊激活处于正常状态，未触发故障熔断。").send(target=target, bot=bot)

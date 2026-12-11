@@ -529,20 +529,29 @@ class ProductionHost:
             unobserved_state = 'failed'
             return attach_streamed(ChatResult(raw_text='', parse_failed=True, parse_failed_reason=f'text_{exc.reason}'))
         except ACPRequestError as exc:
-            reason = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())[:240]
+            redacted = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())
+            reason = redacted[:240]
             logger.warning(f'[ACP] turn rejected (code={exc.code}): {reason}; no fallback or replay')
             if native_command:
                 return refusal('ACP native command rejected', f'ACP 命令被对端拒绝（{exc.code}）：{reason}')
-            return attach_streamed(ChatResult(raw_text='', parse_failed=True, is_transport_error=True))
+            return attach_streamed(ChatResult(
+                raw_text='', parse_failed=True, is_transport_error=True,
+                transport_error_code=exc.code, transport_error_detail=redacted[:400],
+            ))
         except (ACPError, sqlite3.Error, ValueError, OSError) as exc:
             if native_command and isinstance(exc, CandidateFailed):
                 # Surface committed command diagnostics without marking the operation successful.
                 unobserved_state = 'failed'
                 return attach_streamed(ChatResult(raw_text='', parse_failed=True, user_notice=exc.output.strip()[:MAX_BODY_CHARS]))
             code = getattr(exc, 'code', None)
-            reason = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())[:240]
+            redacted = ' '.join(redact_acp_text(str(exc), self._log_secrets).split())
+            reason = redacted[:240]
             logger.warning(f'[ACP] turn failed ({type(exc).__name__}, code={code}): {reason}; no fallback or replay')
-            return attach_streamed(ChatResult(raw_text='', parse_failed=True, is_transport_error=True))
+            return attach_streamed(ChatResult(
+                raw_text='', parse_failed=True, is_transport_error=True,
+                transport_error_code=code if isinstance(code, int) else None,
+                transport_error_detail=redacted[:400],
+            ))
         finally:
             if not published:
                 settle_intent(unobserved_state)

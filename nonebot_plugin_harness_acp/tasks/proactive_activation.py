@@ -26,6 +26,7 @@ from nonebot_plugin_apscheduler import scheduler
 
 from .. import mcp as _mcp  # lazy access to runtime singletons
 from ..core.chat_config import gemini_strict_mode, load_chat_config
+from ..core.fault_breaker import group_fault_breaker
 from ..core.bg_tasks import spawn_bg_task
 from ..core.inflight import make_inflight_key
 from ..core.session import session_domain
@@ -108,8 +109,8 @@ def register_proactive_activation() -> None:
         ):
             return
         cfg = load_chat_config()
-        # Gemini 严格模式：群主动巡查整体停用（启动期快照，重启生效）。
-        if gemini_strict_mode():
+        # Gemini 严格模式或故障熔断开启：群主动巡查整体停用。
+        if gemini_strict_mode() or group_fault_breaker.is_tripped():
             return
         if cfg.proactive_interval_sec <= 0:
             return

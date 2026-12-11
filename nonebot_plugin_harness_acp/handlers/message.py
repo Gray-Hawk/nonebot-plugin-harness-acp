@@ -21,6 +21,7 @@ from ..config import plugin_config
 from ..core import platform_compat
 from ..core import user_lists
 from ..core.chat_config import load_chat_config
+from ..core.fault_breaker import group_fault_breaker
 from ..core.inflight import make_inflight_key
 from ..utils import check_isolation, get_adapter_name
 
@@ -271,6 +272,14 @@ async def handle_message(bot: Bot, event: Event, matcher: Matcher):
         logger.debug(
             f"[ACP skip] isolation_denied adapter={get_adapter_name(target)} "
             f"target={target.id} private={target.private} user={user_id}"
+        )
+        matcher.skip()
+
+    # 上游结构性故障熔断开启期间：关闭全部群聊激活，保留私聊激活（perception 已记录群消息）。
+    if not target.private and group_fault_breaker.is_tripped():
+        logger.debug(
+            f"[ACP skip] group_fault_breaker_tripped adapter={adapter_name} "
+            f"group={target.id} user={user_id}"
         )
         matcher.skip()
 

@@ -10,6 +10,7 @@ from nonebot.adapters import Bot, Event
 from .. import mcp as _mcp
 from ..core import qqtpc_api
 from ..core.chat_config import load_chat_config
+from ..core.fault_breaker import group_fault_breaker
 from ..core.message_origin import MessageSource
 from ..utils import check_isolation, get_adapter_name
 from .message import route_synthesized_input
@@ -42,6 +43,11 @@ async def dispatch(bot: Bot, event: Event):
     adapter_name = get_adapter_name(bot)
     target = _build_target(adapter_name=adapter_name, user_id=user_id, group_id=group_id)
     if not check_isolation(event, target):
+        return
+    if group_id and group_fault_breaker.is_tripped():
+        logger.debug(
+            f"[ACP notice] skip group={group_id} while group_fault_breaker is tripped"
+        )
         return
     nickname = await _resolve_nickname(
         bot, adapter_name=adapter_name, user_id=user_id, group_id=group_id

@@ -48,6 +48,12 @@ from ..core import task_notes
 from ..core import user_lists
 from ..core import control_intent
 from ..core.chat_config import load_chat_config
+from ..core.fault_breaker import (
+    format_private_fault_reply,
+    group_fault_breaker,
+    is_circuit_breaking_fault,
+    notify_masters_fault,
+)
 from ..core.misc_config import load_misc_config
 from ..core.outbound import (
     get_bot_nickname,
@@ -67,6 +73,7 @@ from ..core.prompt_builder import (
 from ..core.steer_seen import _steer_seen_filter
 
 from ..core.session import session_domain, session_manager
+from ..utils import strict_master_allowed
 from .message_media import (
     _absent_media_note,
     _collect_inline_image_urls,
@@ -115,6 +122,100 @@ async def _send_partial_stream_interrupted_notice(
             f"[ACP {mode}] 部分流式中断提醒发送失败 (group={group_id} is_private={is_private})",
             exc_info=True,
         )
+
+
+async def _handle_transport_fault(
+    *,
+    result: ChatResult,
+    bot: Any,
+    target: Any,
+    adapter_name: str,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+    delivery_generation: int,
+) -> bool:
+    """处理结构性故障／限额熔断与显式主人脱敏报错原文。
+
+    返回 True 表示本次错误已由熔断告警链处理（调用方无需再发通用兜底文本）。
+    临时繁忙、请求过多与单次超时返回 False，保持原有静默／兜底策略。
+    """
+    code = getattr(result, "transport_error_code", None)
+    detail = str(getattr(result, "transport_error_detail", "") or "")
+    if not is_circuit_breaking_fault(code, detail):
+        return False
+    first_trip = group_fault_breaker.trip(
+        adapter_name=adapter_name,
+        group_id=None if is_private else group_id,
+        error_code=code,
+        error_detail=detail,
+    )
+    logger.warning(
+        f"[ACP fault] 触发上游故障熔断 (first_trip={first_trip} is_private={is_private} "
+        f"group={group_id} code={code})"
+    )
+    if not is_private:
+        if first_trip:
+            await notify_masters_fault(
+                bot=bot,
+                adapter_name=adapter_name,
+                group_id=group_id,
+                error_code=code,
+                error_detail=detail,
+            )
+        return True
+    if not strict_master_allowed(adapter_name, user_id):
+        return False
+    if delivery_generation != _current_delivery_generation(adapter_name, True, user_id, group_id):
+        return True
+    reply_text = format_private_fault_reply(
+        first_trip=first_trip,
+        error_code=code,
+        error_detail=detail,
+    )
+    try:
+        await send_text_with_media(
+            bot=bot,
+            target=target,
+            text=reply_text,
+            media_urls=[],
+            adapter_name=adapter_name,
+        )
+    except Exception as exc:
+        logger.warning(f"[ACP fault] 私聊故障原文发送失败 (user={user_id}): {exc}")
+    return True
+
+
+async def _maybe_auto_recover_group_fault(
+    *,
+    bot: Any,
+    target: Any,
+    adapter_name: str,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+    delivery_generation: int,
+) -> None:
+    """显式主人在私聊跑通一轮正常对话后，自动解除群聊故障熔断并附带恢复提醒。"""
+    if not is_private or not group_fault_breaker.is_tripped():
+        return
+    if not strict_master_allowed(adapter_name, user_id):
+        return
+    if not group_fault_breaker.reset():
+        return
+    logger.info(f"[ACP fault] 主人私聊恢复正常对话，已自动解除群聊故障熔断 (user={user_id})")
+    if delivery_generation != _current_delivery_generation(adapter_name, True, user_id, group_id):
+        return
+    try:
+        await send_text_with_media(
+            bot=bot,
+            target=target,
+            text="【熔断解除】私聊已恢复正常对话，已自动重新开启群聊激活～",
+            media_urls=[],
+            adapter_name=adapter_name,
+        )
+    except Exception as exc:
+        logger.warning(f"[ACP fault] 熔断自动恢复提醒发送失败 (user={user_id}): {exc}")
 
 
 def _build_quote_context(
@@ -524,6 +625,12 @@ async def _dispatch_chat(
 ):
     """passive/reactive 分叉(原 handle_message 末段,防抖批抽出以便
     防抖到期后与防抖关闭路径共用同一 dispatch)。"""
+    if not target.private and group_fault_breaker.is_tripped():
+        logger.debug(
+            f"[ACP skip] group_fault_breaker_tripped at dispatch "
+            f"adapter={adapter_name} group={group_id} user={user_id}"
+        )
+        return
     if delivery_generation is None:
         # 合成/旧调用没有入场章时在 dispatch 补盖；真人消息在 message.py 更早盖章。
         delivery_generation = _current_delivery_generation(
@@ -1228,17 +1335,39 @@ async def _run_passive_turn(
                 f"(group={group_id} is_private={is_private})"
             )
             _settle(result, "failed", "stream_after_partial")
-            await _send_partial_stream_interrupted_notice(
+            handled_fault = await _handle_transport_fault(
+                result=result,
                 bot=bot,
                 target=target,
                 adapter_name=adapter_name,
-                misc_cfg=misc_cfg,
-                delivery_generation=delivery_generation,
                 is_private=is_private,
                 user_id=user_id,
                 group_id=group_id,
-                mode="passive",
+                delivery_generation=delivery_generation,
             )
+            if not handled_fault:
+                await _send_partial_stream_interrupted_notice(
+                    bot=bot,
+                    target=target,
+                    adapter_name=adapter_name,
+                    misc_cfg=misc_cfg,
+                    delivery_generation=delivery_generation,
+                    is_private=is_private,
+                    user_id=user_id,
+                    group_id=group_id,
+                    mode="passive",
+                )
+            return result
+        if await _handle_transport_fault(
+            result=result,
+            bot=bot,
+            target=target,
+            adapter_name=adapter_name,
+            is_private=is_private,
+            user_id=user_id,
+            group_id=group_id,
+            delivery_generation=delivery_generation,
+        ):
             return result
         if delivery_generation != _current_delivery_generation(adapter_name, is_private, user_id, group_id):
             return result
@@ -1283,6 +1412,16 @@ async def _run_passive_turn(
     if not pairs:
         if not streamed_ids:
             _settle(result, "silent", "empty_output")
+        else:
+            await _maybe_auto_recover_group_fault(
+                bot=bot,
+                target=target,
+                adapter_name=adapter_name,
+                is_private=is_private,
+                user_id=user_id,
+                group_id=group_id,
+                delivery_generation=delivery_generation,
+            )
         return result
     contexts = _observed_terminal_contexts(result, pairs, mode="passive", group_id=group_id)
     if contexts is None:
@@ -1366,6 +1505,15 @@ async def _run_passive_turn(
         if files:
             pacer.sent()
     _finalize_delivery(result)
+    await _maybe_auto_recover_group_fault(
+        bot=bot,
+        target=target,
+        adapter_name=adapter_name,
+        is_private=is_private,
+        user_id=user_id,
+        group_id=group_id,
+        delivery_generation=delivery_generation,
+    )
     await _finish_relay(result, deferred_relay, key=_fb_key, bot=bot, target=target,
                         delivery_generation=delivery_generation, adapter_name=adapter_name,
                         user_id=user_id, group_id=group_id, is_private=is_private)
@@ -1681,7 +1829,17 @@ async def _run_reactive_turn(
                 f"{len(result.streamed_decisions)} 份即时发送 (group={group_id})"
             )
             _settle(result, "failed", "stream_after_partial")
-            if is_direct:
+            handled_fault = await _handle_transport_fault(
+                result=result,
+                bot=bot,
+                target=target,
+                adapter_name=adapter_name,
+                is_private=False,
+                user_id=user_id,
+                group_id=group_id,
+                delivery_generation=delivery_generation,
+            )
+            if not handled_fault and is_direct:
                 await _send_partial_stream_interrupted_notice(
                     bot=bot,
                     target=target,
@@ -1693,6 +1851,17 @@ async def _run_reactive_turn(
                     group_id=group_id,
                     mode="reactive",
                 )
+            return result
+        if await _handle_transport_fault(
+            result=result,
+            bot=bot,
+            target=target,
+            adapter_name=adapter_name,
+            is_private=False,
+            user_id=user_id,
+            group_id=group_id,
+            delivery_generation=delivery_generation,
+        ):
             return result
         if delivery_generation != _current_delivery_generation(adapter_name, False, user_id, group_id):
             return result

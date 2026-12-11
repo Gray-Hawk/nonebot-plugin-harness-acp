@@ -20,6 +20,12 @@ class ChatResult:
     is_transport_error: bool = False
     """ACP request failed; the handler must not deliver diagnostic text as a reply."""
 
+    transport_error_code: int | None = None
+    """上游传输或协议错误码（供故障熔断分类与脱敏告警使用）。"""
+
+    transport_error_detail: str = ""
+    """经 redact_acp_text 脱敏后的简短错误原文，仅限显式主人故障告警使用。"""
+
     is_local_refusal: bool = False
     """请求在调用上游前被本地能力边界拒绝。
 
