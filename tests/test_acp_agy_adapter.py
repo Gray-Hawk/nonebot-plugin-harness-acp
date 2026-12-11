@@ -848,6 +848,170 @@ class HostTests(AgyAdapterCase):
         self.assertIn('未声明', result.parse_failed_reason)
         self.assertEqual(len(self.frames('session/prompt')), 1)  # 命令没有提交
 
+    async def test_delayed_available_commands_update_settled_before_return(self):
+        """session/new 与 session/resume 响应后延迟到达的 available_commands_update 在返回前自动落稳。"""
+        client = self.make_client('delayed-commands')
+        sid = await client.new_session(str(self.workspace), system_prompt='policy')
+        self.assertIn('compact', {item['name'] for item in client.sessions[sid].available_commands})
+        await client.close()
+
+        client2 = self.make_client('delayed-commands')
+        resumed = await client2.resume_session(sid, str(self.workspace), system_prompt='policy')
+        self.assertEqual(resumed, sid)
+        self.assertIn('compact', {item['name'] for item in client2.sessions[sid].available_commands})
+
+    def _write_headless_compact_stub(self, *, mode: str = 'ok') -> tuple[Path, Path]:
+        record_file = Path(self.workspace) / f'headless-compact-{mode}.jsonl'
+        stub = Path(self.workspace) / f'fake_agy_compact_{mode}.py'
+        stub.write_text(
+            "import json, os, pathlib, sys\n"
+            f"rec = pathlib.Path({str(record_file)!r})\n"
+            "argv = sys.argv[1:]\n"
+            "sid = argv[argv.index('-r') + 1] if '-r' in argv else ''\n"
+            "with rec.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': argv, 'cwd': os.getcwd(), 'has_nb_secret': 'AGENT_API_TOKEN' in os.environ}) + '\\n')\n"
+            f"mode = {mode!r}\n"
+            "if mode == 'fail':\n"
+            "    sys.stderr.write('simulated compact failure\\n')\n"
+            "    raise SystemExit(2)\n"
+            "if mode == 'chat-reply':\n"
+            "    print(json.dumps({'conversation_id': sid, 'status': 'SUCCESS', 'response': 'empty session'}))\n"
+            "    raise SystemExit(0)\n"
+            "print(json.dumps({'conversation_id': sid, 'status': 'SUCCESS', 'response': ''}))\n",
+            encoding='utf-8',
+        )
+        return stub, record_file
+
+    async def test_custom_agent_headless_compact_via_host_and_idle(self):
+        """自定义 --agent 在 ACP 未广告 compact 时，手动与闲置 /compact 透明走官方 headless CLI 并无缝接回。"""
+        manager = self.store_manager()
+        route = ('milky', True, '1', None)
+        key = manager.get_session_key(*route)
+        with patch.dict('os.environ', {'AGENT_API_TOKEN': 'nb-secret-should-not-leak'}):
+            host = self.host('custom-agent-no-compact', agent_acp_agent='custom-agent', agent_acp_model='gemini-4-neon')
+            stub, record_file = self._write_headless_compact_stub(mode='ok')
+            await host.candidate.chat(session_key=key, content='hi', system_prompt='policy',
+                                      idempotency_key='k1')
+            client = host.candidate._client
+            sid = host.candidate._session_ids[key]
+            client._headless_compact_argv_prefix = (sys.executable, '-B', str(stub))
+            self.assertNotIn('compact', {item['name'] for item in client.sessions[sid].available_commands})
+            self.assertTrue(client.supports_native_command(sid, 'compact'))
+
+            manager.advance_push_watermark('milky', '1', None, 77, key, is_private=True)
+            result = await host.chat(
+                tracker=self.ledger(), session_key=key, content='/compact', prompt_blocks=[],
+                scope=self.scope(), approval_callback=None, activity_callback=None,
+                native_command='compact',
+            )
+            self.assertFalse(result.parse_failed)
+            self.assertEqual(result.raw_text, '')
+            self.assertEqual(manager.get_context_floor('milky', '1', None, is_private=True), 77)
+
+            # 闲置自动压缩路径同样透明生效
+            await host.candidate.idle_turn(key, 'compress')
+
+            # 压缩接回后下一句正常聊天无缝继续
+            raw, _ = await host.candidate.chat(session_key=key, content='继续聊',
+                                               system_prompt='policy', idempotency_key='k2')
+            self.assertIn('你好', raw)
+
+        calls = [json.loads(line) for line in record_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertFalse(call['has_nb_secret'])
+            self.assertIn('-r', call['argv'])
+            self.assertIn(sid, call['argv'])
+            self.assertIn('--agent', call['argv'])
+            self.assertIn('custom-agent', call['argv'])
+            self.assertIn('--model', call['argv'])
+            self.assertIn('gemini-4-neon', call['argv'])
+            self.assertIn('-p=/compact', call['argv'])
+        # 两次压缩各触发一次 session/close 与 session/resume，且 resume 不重复追加 systemPrompt
+        self.assertEqual(len(self.frames('session/close')), 2)
+        resumes = self.frames('session/resume')
+        self.assertEqual(len(resumes), 2)
+        for frame in resumes:
+            self.assertNotIn('_meta', frame['params'])
+
+    async def test_custom_agent_prefers_native_acp_compact_when_advertised(self):
+        """若未来对端在 --agent 下已广告 compact，优先走原生 ACP 路径，不额外起 headless 子进程。"""
+        host = self.host('compact', agent_acp_agent='custom-agent')
+        stub, record_file = self._write_headless_compact_stub(mode='ok')
+        await host.candidate.chat(session_key='local', content='hi', system_prompt='policy',
+                                  idempotency_key='k1')
+        client = host.candidate._client
+        client._headless_compact_argv_prefix = (sys.executable, '-B', str(stub))
+        result = await host.chat(
+            tracker=self.ledger(), session_key='local', content='/compact', prompt_blocks=[],
+            scope=self.scope(), approval_callback=None, activity_callback=None,
+            native_command='compact',
+        )
+        self.assertFalse(result.parse_failed)
+        self.assertFalse(record_file.exists())
+        self.assertEqual(len(self.frames('session/close')), 0)
+        self.assertEqual([frame['params']['prompt'][0]['text'] for frame in self.frames('session/prompt')],
+                         ['hi', '/compact'])
+
+    async def test_custom_agent_headless_compact_fail_closed_and_recoverable(self):
+        """headless /compact 退出非零或返回聊天正文时 fail-closed，不锁死 uncertain，下条新消息可 resume 恢复。"""
+        for mode in ('fail', 'chat-reply'):
+            with self.subTest(mode=mode):
+                manager = self.store_manager()
+                route = ('milky', True, '1', None)
+                key = manager.get_session_key(*route)
+                host = self.host('custom-agent-no-compact', agent_acp_agent='custom-agent')
+                stub, _ = self._write_headless_compact_stub(mode=mode)
+                await host.candidate.chat(session_key=key, content='hi', system_prompt='policy',
+                                          idempotency_key=f'k1-{mode}')
+                client = host.candidate._client
+                sid = host.candidate._session_ids[key]
+                client._headless_compact_argv_prefix = (sys.executable, '-B', str(stub))
+                manager.advance_push_watermark('milky', '1', None, 55, key, is_private=True)
+
+                result = await host.chat(
+                    tracker=self.ledger(), session_key=key, content='/compact', prompt_blocks=[],
+                    scope=self.scope(), approval_callback=None, activity_callback=None,
+                    native_command='compact',
+                )
+                self.assertTrue(result.parse_failed)
+                self.assertIsNone(manager.get_context_floor('milky', '1', None, is_private=True))
+                self.assertNotIn(sid, client._uncertain)
+                self.assertEqual(client.sessions[sid].state, 'unknown')
+
+                # 下一条新消息可自然 resume 接回，不被迫 /clear
+                raw, _ = await host.candidate.chat(session_key=key, content='继续',
+                                                   system_prompt='policy', idempotency_key=f'k2-{mode}')
+                self.assertIn('你好', raw)
+
+    def test_headless_compact_argv_forwards_safe_flags_only(self):
+        client = AgyStdioClient(
+            cli_path='/usr/local/bin/agy',
+            cli_args=(
+                'acp', '--process-per-session', '--dangerously-skip-permissions',
+                '--gemini-dir', '/tmp/g', '--app-data-dir=custom-app', '--sandbox=false',
+            ),
+            agent='custom-agent',
+            model='gemini-4-neon-high',
+            workspace=self.workspace,
+        )
+        argv = client._headless_compact_argv('sid-1', '/compact')
+        self.assertEqual(
+            argv,
+            [
+                '/usr/local/bin/agy',
+                '--dangerously-skip-permissions',
+                '--gemini-dir', '/tmp/g',
+                '--app-data-dir=custom-app',
+                '--sandbox=false',
+                '-r', 'sid-1',
+                '--agent', 'custom-agent',
+                '--model', 'gemini-4-neon-high',
+                '--output-format', 'json',
+                '-p=/compact',
+            ],
+        )
+
     async def test_host_clear_generation_and_new_session(self):
         host = self.host('clear')
         task = asyncio.create_task(host.candidate.chat(session_key='local', content='hi',

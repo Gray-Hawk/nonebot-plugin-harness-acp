@@ -768,6 +768,13 @@ class Candidate:
         if action == 'compress':
             native_command = next((name for name in ('compact', 'compress') if name in commands), None)
             if native_command is None:
+                supports = getattr(wire, 'supports_native_command', None)
+                if callable(supports):
+                    native_command = next(
+                        (name for name in ('compact', 'compress') if supports(sid, name)),
+                        None,
+                    )
+            if native_command is None:
                 raise CandidateRefusal('对端未声明压缩命令')
             content = '/' + native_command
         else:
@@ -841,10 +848,14 @@ class Candidate:
             session = client.sessions.get(sid) if client is not None and not client.disconnected else None
             if session is None or session.state == 'unknown':
                 raise CandidateRefusal('当前没有可用的标准 ACP 会话，命令未执行。')
-            if not any(
-                    isinstance(item, dict) and item.get('name') == native_command
-                    for item in session.available_commands):
-                raise CandidateRefusal('当前 ACP 会话未声明该原生命令，命令未执行。')
+            advertised = any(
+                isinstance(item, dict) and item.get('name') == native_command
+                for item in session.available_commands
+            )
+            if not advertised:
+                supports = getattr(client, 'supports_native_command', None)
+                if not (callable(supports) and supports(sid, native_command)):
+                    raise CandidateRefusal('当前 ACP 会话未声明该原生命令，命令未执行。')
         if parent_session is not None:
             # Reuse the parent's exact setup and credential; never create or resume.
             system_prompt = self._system_prompts[session_key]

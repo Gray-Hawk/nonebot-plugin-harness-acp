@@ -63,6 +63,19 @@ CAP_SYSTEM_PROMPT_APPEND = "system_prompt_append"
 _AUTO_COMPACT_MIN_PEAK = 30_000
 _AUTO_COMPACT_MIN_DROP = 20_000
 _AUTO_COMPACT_DROP_RATIO = 0.5
+# `session/new` 与 `session/resume` 响应后，对端 `available_commands_update` 通常晚 10ms 左右到达；
+# 短暂等待可消除首次读命令表的异步竞态，超期即放行不阻塞。
+_COMMANDS_WAIT_TIMEOUT = 0.3
+# 透明 headless `/compact` 透传参数白名单：只保留对 `agy -r ... -p` 有意义的配置项，
+# 过滤 `acp` 子命令及 `--process-per-session` 等 ACP 专属参数。
+_HEADLESS_VALUE_FLAGS = frozenset({
+    "--gemini-dir", "--gemini_dir", "--app-data-dir", "--app_data_dir",
+    "--cloud_code_endpoint", "--add-dir",
+})
+_HEADLESS_BOOL_FLAGS = frozenset({
+    "--dangerously-skip-permissions", "--sandbox",
+    "--disable-telemetry", "--disable_telemetry",
+})
 
 
 def system_prompt_hash(text: str) -> str:
@@ -212,6 +225,8 @@ class AgyStdioClient:
         on_attachment_retired: Callable[[str], None] | None = None,
         on_update=None,
         on_permission=None,
+        commands_wait_timeout: float = _COMMANDS_WAIT_TIMEOUT,
+        headless_compact_argv_prefix: Sequence[str] | None = None,
     ) -> None:
         self._cli_path = cli_path or "agy"
         self._cli_args = tuple(DEFAULT_ACP_ARGS if cli_args is None else cli_args)
@@ -240,6 +255,12 @@ class AgyStdioClient:
         self._bash_env = self._workspace / sandbox.SANDBOX_BASH_ENV_NAME
         self._prompt_timeout = float(prompt_timeout)
         self._rpc_timeout = float(rpc_timeout)
+        self._commands_wait_timeout = max(0.0, float(commands_wait_timeout))
+        self._headless_compact_argv_prefix = (
+            tuple(str(item) for item in headless_compact_argv_prefix)
+            if headless_compact_argv_prefix is not None
+            else None
+        )
         self._mcp_server = dict(mcp_server) if mcp_server is not None else None
         # 本 NB MCP server 已经登记的工具名：MCP 自动放行只认这个集合（不按裸前缀）。
         self._mcp_tools = frozenset(str(name) for name in (mcp_tools or ()) if str(name))
@@ -264,6 +285,8 @@ class AgyStdioClient:
         self._sid_of_live: dict[str, str] = {}
         self._hashes: dict[str, str] = {}
         self._models: dict[str, str] = {}
+        self._cwds: dict[str, str] = {}
+        self._commands_events: dict[str, asyncio.Event] = {}
         self._retired: dict[str, asyncio.Event] = {}
         # 发送后结果未知（超时／断线／无法解析的终态）：不重放、不切换实现，
         # 与 V1Client 的 uncertain 同语义，只有 /clear 才能重新开始。
@@ -622,6 +645,8 @@ class AgyStdioClient:
             return
         if kind in ("available_commands_update", "config_option_update", "state_update"):
             session.apply_update(update)
+            if kind == "available_commands_update":
+                self._commands_events.setdefault(sid, asyncio.Event()).set()
         elif kind == "usage_update":
             session.usage = update
             self._observe_usage(sid, live_sid, session, update)
@@ -940,6 +965,8 @@ class AgyStdioClient:
         self._retired.pop(sid, None)
         self._hashes.pop(sid, None)
         self._models.pop(sid, None)
+        self._cwds.pop(sid, None)
+        self._commands_events.pop(sid, None)
         self._mcp_tokens.pop(sid, None)
         self._control_turns.pop(sid, None)
         if not self.supports_close:
@@ -959,7 +986,7 @@ class AgyStdioClient:
         if old == new:
             return
         self.sessions.pop(old, None)
-        for table in (self._hashes, self._models, self._mcp_tokens):
+        for table in (self._hashes, self._models, self._mcp_tokens, self._cwds, self._commands_events):
             if old in table:
                 table[new] = table.pop(old)
         self._control_turns.pop(old, None)
@@ -993,6 +1020,9 @@ class AgyStdioClient:
                 raise ACPError("Invalid or duplicate ACP session ID")
             session = self.sessions[live] = AgySession(state="idle")
             session.apply_setup(result)
+            event = self._commands_events[live] = asyncio.Event()
+            if session.available_commands:
+                event.set()
             self._live[live] = live
             self._sid_of_live[live] = live
             self._retired[live] = asyncio.Event()
@@ -1022,8 +1052,10 @@ class AgyStdioClient:
         live, _result, text, _session = await self._create_live_session(cwd, system_prompt, mcp_bearer)
         sid = live
         self._hashes[sid] = system_prompt_hash(text) if text else ''
+        self._cwds[sid] = cwd
         if mcp_bearer is not None:
             self._mcp_tokens[sid] = mcp_bearer
+        await self._wait_for_commands(sid)
         return sid
 
     async def resume_session(self, sid: str, cwd: str, *, system_prompt='',
@@ -1067,6 +1099,9 @@ class AgyStdioClient:
             self._retired.setdefault(sid, asyncio.Event()).clear()
             if isinstance(result, dict):
                 session_obj.apply_setup(result)
+            event = self._commands_events.setdefault(sid, asyncio.Event())
+            if session_obj.available_commands:
+                event.set()
             session_obj.state = "idle"
             attached["session"] = session_obj
 
@@ -1096,6 +1131,7 @@ class AgyStdioClient:
             effective = new_live
             self._hashes[effective] = system_prompt_hash(text) if text else ''
             self._models[effective] = self._model
+            self._cwds[effective] = cwd
             if mcp_bearer is not None:
                 self._mcp_tokens[effective] = mcp_bearer
             else:
@@ -1105,6 +1141,7 @@ class AgyStdioClient:
             _ = payload
             self._retired.setdefault(effective, asyncio.Event()).clear()
             logger.warning("[ACP agy] session/resume 失败 code=-32602，已重建会话")
+            await self._wait_for_commands(effective)
             return effective
         # resume 成功：同步登记点已经提交映射；这里只补哈希／凭据与模型对齐。
         session = attached.get("session")
@@ -1112,6 +1149,7 @@ class AgyStdioClient:
             raise ACPError("session/resume 未登记会话")
         if changed:
             self._hashes[sid] = prompt_hash
+        self._cwds[sid] = cwd
         if mcp_bearer is not None:
             self._mcp_tokens[sid] = mcp_bearer
         else:
@@ -1124,6 +1162,7 @@ class AgyStdioClient:
                             if isinstance(item, dict) and item.get("current")), None)
             if current != self._model and self._models.get(sid) != self._model:
                 await self._apply_model(sid, self._model)
+        await self._wait_for_commands(sid)
         return sid
 
     async def list_sessions(self, *, cwd: str | None = None, cursor: str | None = None) -> dict:
@@ -1153,6 +1192,8 @@ class AgyStdioClient:
         self.sessions.pop(sid, None)
         self._hashes.pop(sid, None)
         self._models.pop(sid, None)
+        self._cwds.pop(sid, None)
+        self._commands_events.pop(sid, None)
         self._mcp_tokens.pop(sid, None)
         self._retired.pop(sid, None)
         self._uncertain.discard(sid)
@@ -1214,6 +1255,213 @@ class AgyStdioClient:
         return {item["name"] for item in session.available_commands
                 if isinstance(item, dict) and isinstance(item.get("name"), str)}
 
+    async def _wait_for_commands(self, sid: str) -> None:
+        """短暂等待对端紧随 setup 到达的 ``available_commands_update``。"""
+        if self._commands_wait_timeout <= 0 or self.disconnected:
+            return
+        session = self.sessions.get(sid)
+        if session is None or session.available_commands:
+            return
+        event = self._commands_events.setdefault(sid, asyncio.Event())
+        if event.is_set():
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout=self._commands_wait_timeout)
+        except TimeoutError:
+            pass
+
+    def _can_headless_compact(self, sid: str) -> bool:
+        """自定义 ``--agent`` 在 ACP 模式漏广告 ``compact`` 时，允许走官方 headless CLI 兜底。"""
+        if not self._agent or self.disconnected or sid in self._uncertain:
+            return False
+        if not (self.supports_close and self.supports_resume):
+            return False
+        session = self.sessions.get(sid)
+        retired = self._retired.get(sid)
+        return (
+            session is not None
+            and session.state == "idle"
+            and not (retired and retired.is_set())
+        )
+
+    def supports_native_command(self, sid: str, name: str) -> bool:
+        """对端已广告直接放行；配置了自定义 ``--agent`` 且 ACP 未广告 ``compact`` 时启用透明兜底。"""
+        if name in self._advertised_command_names(sid):
+            return True
+        return name == "compact" and self._can_headless_compact(sid)
+
+    def _headless_compact_prompt(self, sid: str, blocks: Sequence[dict]) -> str | None:
+        if len(blocks) != 1 or blocks[0].get("type") != "text":
+            return None
+        text = str(blocks[0].get("text") or "").strip()
+        if text != "/compact" and not text.startswith("/compact "):
+            return None
+        return text if self._can_headless_compact(sid) else None
+
+    def _headless_compact_argv(self, live: str, prompt_text: str) -> list[str]:
+        prefix = list(self._headless_compact_argv_prefix) if self._headless_compact_argv_prefix is not None else [self._cli_path]
+        forwarded: list[str] = []
+        args = list(self._effective_cli_args)
+        idx = 0
+        while idx < len(args):
+            item = args[idx]
+            if item in _HEADLESS_VALUE_FLAGS:
+                if idx + 1 < len(args):
+                    forwarded.extend((item, args[idx + 1]))
+                    idx += 2
+                    continue
+            elif any(item.startswith(f"{flag}=") for flag in _HEADLESS_VALUE_FLAGS):
+                forwarded.append(item)
+            elif item in _HEADLESS_BOOL_FLAGS or item.startswith("--sandbox="):
+                forwarded.append(item)
+            idx += 1
+        argv = [*prefix, *forwarded, "-r", live, "--agent", self._agent]
+        if self._model:
+            argv.extend(["--model", self._model])
+        argv.extend(["--output-format", "json", f"-p={prompt_text}"])
+        return argv
+
+    @staticmethod
+    def _parse_headless_compact_json(raw: str) -> dict | None:
+        text = (raw or "").strip()
+        if not text:
+            return None
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+        return None
+
+    async def _run_headless_compact(self, sid: str, prompt_text: str) -> tuple[str, tuple[str, list[str]]]:
+        """透明补全自定义 ``--agent`` 在 ACP 模式下缺失的 ``/compact``：
+        ``session/close`` 释放会话 → 官方 ``agy -r <live> --agent <name> -p=/compact`` 生成真 CHECKPOINT
+        → 同一 ACP 进程 ``session/resume`` 无缝接回。
+        """
+        session = self.sessions[sid]
+        live = self._live.get(sid, sid)
+        cwd = self._cwds.get(sid) or str(self._workspace)
+        mcp_bearer = self._mcp_tokens.get(sid)
+        session.state = "running"
+        session._tool_previews.clear()
+        self._control_turns[sid] = False
+
+        # 1. 先在 ACP 侧释放该会话（保留内存绑定与 MCP 凭据，不触发退役）。
+        try:
+            await self._rpc("session/close", {"sessionId": live})
+        except BaseException:
+            session.state = "unknown"
+            raise
+
+        # 2. 用相同白名单环境与同模型调官方 headless CLI 执行 /compact。
+        argv = self._headless_compact_argv(live, prompt_text)
+        env = sandbox.prepare_sandbox_env(self._sandbox_shell, self._bash_env, self._child_env)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+        )
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=self._prompt_timeout)
+        except TimeoutError:
+            await self._kill_subprocess(proc)
+            session.state = "unknown"
+            raise ACPTimeout("AGY headless /compact 超时") from None
+        except asyncio.CancelledError:
+            await self._kill_subprocess(proc)
+            session.state = "unknown"
+            raise
+
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            session.state = "unknown"
+            logger.warning(f"[ACP agy] headless /compact 失败 rc={proc.returncode} stderr={stderr_text[:200]}")
+            raise ACPError(f"AGY headless /compact 失败（exit={proc.returncode}）")
+
+        payload = self._parse_headless_compact_json(stdout_text)
+        if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+            session.state = "unknown"
+            logger.warning(f"[ACP agy] headless /compact 返回未确认成功: {stdout_text[:200]}")
+            raise ACPError("AGY headless /compact 未确认成功")
+        conv_id = str(payload.get("conversation_id") or "")
+        if conv_id and conv_id != live:
+            session.state = "unknown"
+            raise ACPError("AGY headless /compact 返回的会话 ID 不匹配")
+        if prompt_text == "/compact" and str(payload.get("response") or "").strip():
+            # 纯 `/compact` 在官方语义里写完 checkpoint 后直接结束（response 为空）；
+            # 若回出普通聊天文本说明未触发压缩（例如空会话），按未完成 fail-closed。
+            session.state = "unknown"
+            raise ACPError("AGY headless /compact 未生成压缩摘要")
+
+        # 3. 同一 ACP 进程无缝 resume 接回（不重复追加 systemPrompt）。
+        params: dict[str, Any] = {"sessionId": live, "cwd": cwd, "mcpServers": self._mcp_servers(mcp_bearer)}
+        self._commands_events[sid] = asyncio.Event()
+
+        def reattach(result: dict) -> None:
+            session_obj = self.sessions.get(sid)
+            if session_obj is None:
+                session_obj = self.sessions[sid] = AgySession(state="unknown")
+            self._live[sid] = live
+            self._sid_of_live[live] = sid
+            self._retired.setdefault(sid, asyncio.Event()).clear()
+            if isinstance(result, dict):
+                session_obj.apply_setup(result)
+            if session_obj.available_commands:
+                self._commands_events[sid].set()
+            session_obj.peak_used = 0
+            session_obj.auto_compacted = False
+            session_obj.state = "idle"
+
+        try:
+            await self._rpc("session/resume", params, on_result=reattach)
+            if self._model and self.advertised_models(sid):
+                self._check_model(sid, self._model)
+                current = next((item.get("modelId") for item in self.advertised_models(sid)
+                                if isinstance(item, dict) and item.get("current")), None)
+                if current != self._model and self._models.get(sid) != self._model:
+                    await self._apply_model(sid, self._model)
+            await self._wait_for_commands(sid)
+        except BaseException:
+            if sid in self.sessions:
+                self.sessions[sid].state = "unknown"
+            raise
+
+        self._control_turns[sid] = True
+        logger.info(f"[ACP agy] headless /compact 已完成并接回 sid={sid}")
+        return "end_turn", ("", [])
+
+    @staticmethod
+    async def _kill_subprocess(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                return
+            await proc.wait()
+
     def _control_command(self, sid: str, blocks: list[dict]) -> str | None:
         # 只有对端当次广告过的旧候选已验证命令才算控制轮（无硬编码命令表）。
         if len(blocks) != 1 or blocks[0].get("type") != "text":
@@ -1244,6 +1492,10 @@ class AgyStdioClient:
         except ACPRequestError:
             raise PromptNotSubmitted("ACP Agent 未声明该输入能力，或内容无效；未提交消息") from None
         control_name = self._control_command(sid, blocks)
+        if control_name is None:
+            headless_prompt = self._headless_compact_prompt(sid, blocks)
+            if headless_prompt is not None:
+                return await self._run_headless_compact(sid, headless_prompt)
         session.state = "running"
         session._tool_previews.clear()
         self._control_turns[sid] = control_name is not None

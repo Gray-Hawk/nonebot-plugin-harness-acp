@@ -116,13 +116,18 @@ CONTROL_RECEIPT = {
 
 def commands_update_frame(sid):
     """真机 ``available_commands_update`` 帧（session/new 与 session/resume 同形）。"""
+    commands = (
+        [{'name': 'plan', 'description': 'Plan'}, {'name': 'schedule', 'description': 'Schedule'}]
+        if scenario == 'custom-agent-no-compact'
+        else [
+            {'name': 'compact', 'description': 'Compact the conversation'},
+            {'name': 'help', 'description': 'Show help'},
+        ]
+    )
     return {'jsonrpc': '2.0', 'method': 'session/update',
             'params': {'sessionId': sid, 'update': {
                 'sessionUpdate': 'available_commands_update',
-                'availableCommands': [
-                    {'name': 'compact', 'description': 'Compact the conversation'},
-                    {'name': 'help', 'description': 'Show help'},
-                ]}}}
+                'availableCommands': commands}}}
 
 
 INFO = {'name': 'Antigravity ACP Server', 'version': '1.5.27'}
@@ -452,6 +457,11 @@ for line in sys.stdin:
         commands_update = commands_update_frame(sid)
         if scenario == 'plain':
             reply(frame, setup)
+        elif scenario == 'delayed-commands':
+            import time
+            reply(frame, setup)
+            time.sleep(0.03)
+            send(method=commands_update['method'], params=commands_update['params'])
         else:
             # 真机／高负载下响应与紧随的通知会落在同一次管道读缓冲里：一律同批写入，
             # 让「同步登记点」成为确定性前提，而不是靠调度运气。
@@ -477,6 +487,15 @@ for line in sys.stdin:
             # 跨重启首次 resume：响应与 available_commands_update 同批到达。
             send_batch([{'jsonrpc': '2.0', 'id': frame['id'], 'result': {}},
                         commands_update_frame(sid)])
+        elif scenario == 'delayed-commands':
+            import time
+            reply(frame, {})
+            time.sleep(0.03)
+            commands_update = commands_update_frame(sid)
+            send(method=commands_update['method'], params=commands_update['params'])
+        elif scenario == 'custom-agent-no-compact':
+            send_batch([{'jsonrpc': '2.0', 'id': frame['id'], 'result': {}},
+                        commands_update_frame(sid)])
         else:
             reply(frame, {})
     elif method == 'session/set_model':
@@ -486,8 +505,9 @@ for line in sys.stdin:
         reply(frame, {})
     elif method == 'session/close':
         sid = params.get('sessionId')
-        sessions.pop(sid, None)
-        save_store(store)
+        if scenario != 'custom-agent-no-compact':
+            sessions.pop(sid, None)
+            save_store(store)
         reply(frame, {})
     elif method == 'session/prompt':
         handle_prompt(frame)
