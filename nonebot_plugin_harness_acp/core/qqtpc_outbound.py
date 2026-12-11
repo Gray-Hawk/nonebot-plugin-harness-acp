@@ -45,7 +45,7 @@ async def sticker_receipt(bot, *, adapter_name, target, raw: bytes):
         from nonebot.adapters.milky import MessageSegment
 
         api = f'send_{scope}_message'
-        image = MessageSegment.image(base64=encoded, summary='[表情包]', sub_type='sticker')
+        image = MessageSegment.image(base64=encoded, sub_type='sticker')
         return await getattr(bot, api)(**params, message=image)
     if tag == 'onebotv11':
         image = {'type': 'image', 'data': {'file': 'base64://' + encoded, 'sub_type': 1}}

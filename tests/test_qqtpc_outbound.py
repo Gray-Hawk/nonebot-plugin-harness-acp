@@ -121,6 +121,8 @@ class QQTPCOutboundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args['user_id' if private else 'group_id'], 54321)
         data = args['message'][0]['data']
         self.assertEqual(data['sub_type'], 1 if tag == 'onebotv11' else 'sticker')
+        if tag == 'milky':
+            self.assertIsNone(data.get('summary'))
         self.assertEqual(base64.b64decode(data['file' if tag == 'onebotv11' else 'uri'].removeprefix('base64://')), PNG)
 
     async def test_sticker_receipts_and_one_attempt(self):
