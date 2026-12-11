@@ -91,9 +91,8 @@ class ChatBodyWithoutRegionMarkerTests(unittest.TestCase):
         self.assertEqual(built.content, "【系统触发，非真人发言】")
         self.assertNotIn("<聊天消息区域起始>", built.content)
 
-    def test_static_input_note_moved_into_system_prompt_within_budget(self) -> None:
+    def test_static_input_note_moved_into_system_prompt(self) -> None:
         prompt = _render_system("standard", "group", anchor=True)
-        self.assertLessEqual(len(prompt), 4000, len(prompt))
         self.assertIn("每轮仅含未推送新消息（更早见会话历史）", prompt)
         self.assertIn("私聊对方 `[m:<id>]:`、己 `[m:<id>] [我]:`", prompt)
         self.assertNotIn("聊天消息区域", prompt)

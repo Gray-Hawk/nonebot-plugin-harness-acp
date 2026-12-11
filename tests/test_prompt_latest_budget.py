@@ -1,4 +1,4 @@
-"""最新版提示压缩专项回归：字符预算、去重、语义保真与接口隔离。
+"""最新版提示专项回归：分段注入兼容、去重、语义保真与接口隔离。
 
 不连接任何生产服务；所有配置状态均在用例内隔离还原。
 """
@@ -14,6 +14,7 @@ from nonebot_plugin_harness_acp.core import chat_config as cc
 from nonebot_plugin_harness_acp.core import decision_contract as dc
 from nonebot_plugin_harness_acp.core import prompt_builder as pb
 from nonebot_plugin_harness_acp.core.acp import prompt_blocks
+from nonebot_plugin_harness_acp.core.acp.v2 import V2Client
 from nonebot_plugin_harness_acp.core import reply_sections as sections
 from nonebot_plugin_harness_acp.core.message_buffer import BufferedMessage
 from nonebot_plugin_harness_acp.core.message_origin import MessageOrigin
@@ -32,6 +33,48 @@ FAKE_STICKER_LIB = type(
 )()
 
 
+RESERVED_SECTION_MARKERS = (
+    "<!-- hermes-plugin-sections:",
+    "<!-- hermes-plugin-section-chars:",
+)
+
+
+def _render_blocks(
+    backend: str,
+    scope: str,
+    *,
+    anchor: bool = True,
+    sticker: bool = False,
+    profile: bool = False,
+    private_routing: bool = False,
+    self_nickname: str = "小桥",
+) -> list[dict]:
+    cc._store.commit(cc.parse_chat_config({"task_anchor_enabled": anchor}))
+    with patch.object(plugin_config, "agent_acp_backend", backend), \
+            patch.object(pb, "sticker_feature_enabled", return_value=sticker), \
+            patch.object(pb, "default_sticker_library", return_value=FAKE_STICKER_LIB):
+        if scope == "group":
+            return prompt_blocks.reactive(
+                profile_block=SAMPLE_PROFILE if profile else None,
+                group_profile_enabled=profile,
+                memory_root=SAMPLE_MEMORY_ROOT if profile else None,
+                adapter="onebotv11",
+                group_id="90002",
+                self_id="90001",
+                self_nickname=self_nickname,
+            )
+        return prompt_blocks.passive(
+            adapter="onebotv11",
+            is_private=True,
+            user_id="10001",
+            group_id=None,
+            private_decision=True,
+            profile_block=None,
+            group_profile_enabled=private_routing,
+            memory_root=SAMPLE_MEMORY_ROOT if private_routing else None,
+        )
+
+
 def _render_system(
     backend: str,
     scope: str,
@@ -42,57 +85,52 @@ def _render_system(
     private_routing: bool = False,
     self_nickname: str = "小桥",
 ) -> str:
-    cc._store.commit(cc.parse_chat_config({"task_anchor_enabled": anchor}))
-    with patch.object(plugin_config, "agent_acp_backend", backend), \
-            patch.object(pb, "sticker_feature_enabled", return_value=sticker), \
-            patch.object(pb, "default_sticker_library", return_value=FAKE_STICKER_LIB):
-        if scope == "group":
-            return "\n\n".join(block["text"] for block in prompt_blocks.reactive(
-                profile_block=SAMPLE_PROFILE if profile else None,
-                group_profile_enabled=profile,
-                memory_root=SAMPLE_MEMORY_ROOT if profile else None,
-                adapter="onebotv11",
-                group_id="90002",
-                self_id="90001",
-                self_nickname=self_nickname,
-            ))
-        return "\n\n".join(block["text"] for block in prompt_blocks.passive(
-            adapter="onebotv11",
-            is_private=True,
-            user_id="10001",
-            group_id=None,
-            private_decision=True,
-            profile_block=None,
-            group_profile_enabled=private_routing,
-            memory_root=SAMPLE_MEMORY_ROOT if private_routing else None,
-        ))
+    return "\n\n".join(
+        block["text"]
+        for block in _render_blocks(
+            backend,
+            scope,
+            anchor=anchor,
+            sticker=sticker,
+            profile=profile,
+            private_routing=private_routing,
+            self_nickname=self_nickname,
+        )
+    )
 
 
 class PromptLatestBudgetTests(unittest.TestCase):
     def setUp(self) -> None:
         self.addCleanup(cc._store.commit, cc.ChatConfig())
 
-    def test_acp_default_group_fits_single_segment_4000(self) -> None:
-        prompt = _render_system("standard", "group", anchor=True)
-        self.assertLessEqual(
-            len(prompt),
-            4000,
-            f"ACP 默认群聊 system prompt 超过 4000 字符: {len(prompt)}",
-        )
-
-    def test_acp_group_no_anchor_and_with_sticker_fit_4000(self) -> None:
-        no_anchor = _render_system("standard", "group", anchor=False)
-        no_anchor_sticker = _render_system("standard", "group", anchor=False, sticker=True)
-        self.assertLessEqual(len(no_anchor), 3600, len(no_anchor))
-        self.assertLessEqual(len(no_anchor_sticker), 4000, len(no_anchor_sticker))
-
-    def test_acp_private_default_and_all_opts_have_generous_margin(self) -> None:
-        priv_default = _render_system("standard", "private", anchor=True)
-        priv_all = _render_system(
-            "standard", "private", anchor=True, sticker=True, private_routing=True,
-        )
-        self.assertLessEqual(len(priv_default), 2500, len(priv_default))
-        self.assertLessEqual(len(priv_all), 3000, len(priv_all))
+    def test_acp_system_prompt_blocks_are_segmentable_for_standard_append(self) -> None:
+        client = object.__new__(V2Client)
+        client.capabilities = {"session": {"systemPrompt": {}}}
+        client._mcp_server = None
+        cases = [
+            ("group_default", "group", dict(anchor=True)),
+            ("group_no_anchor", "group", dict(anchor=False)),
+            ("group_all_opts", "group", dict(anchor=True, sticker=True, profile=True)),
+            ("private_default", "private", dict(anchor=True)),
+            ("private_all_opts", "private", dict(anchor=True, sticker=True, private_routing=True)),
+        ]
+        for label, scope, kwargs in cases:
+            with self.subTest(case=label):
+                blocks = _render_blocks("standard", scope, **kwargs)
+                self.assertTrue(blocks)
+                params = client._setup_params("/tmp", blocks)
+                sp = params["systemPrompt"]
+                self.assertEqual(sp["mode"], "append")
+                self.assertNotIn("_meta", sp)
+                self.assertEqual(len(sp["content"]), len(blocks))
+                for block in sp["content"]:
+                    self.assertEqual(block["type"], "text")
+                    text = block["text"]
+                    self.assertTrue(text.strip())
+                    self.assertNotIn("\x00", text)
+                    text.encode("utf-8")
+                    for marker in RESERVED_SECTION_MARKERS:
+                        self.assertNotIn(marker, text)
 
     def test_acp_deduplicates_input_structure_and_keeps_system_out_of_user_body(self) -> None:
         prompt = _render_system("standard", "group", anchor=True)
