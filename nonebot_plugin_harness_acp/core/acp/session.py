@@ -52,16 +52,21 @@ class Session:
         # Save only fields shown in the operation preview, never opaque tool
         # payloads. Omitted fields retain their value; null/invalid values clear it.
         current = dict(previous)
-        for key in ('title', 'name', 'rawInput', 'locations'):
+        raw_input_keys = (
+            'command', 'CommandLine', 'command_line',
+            'cwd', 'Cwd',
+            'path', 'Path', 'file_path', 'FilePath', 'TargetFile', 'target_file',
+        )
+        for key in ('title', 'name', 'kind', 'rawInput', 'locations'):
             if key not in patch:
                 continue
             value = patch[key]
             if key == 'rawInput' and isinstance(value, dict):
-                current[key] = {k: value[k] for k in ('command', 'cwd', 'path') if isinstance(value.get(k), str)}
+                current[key] = {k: value[k] for k in raw_input_keys if isinstance(value.get(k), str)}
             elif key == 'locations' and isinstance(value, list):
                 current[key] = [{'path': loc['path']} for loc in value if isinstance(loc, dict)
                                 and isinstance(loc.get('path'), str)]
-            elif key in ('title', 'name') and isinstance(value, str):
+            elif key in ('title', 'name', 'kind') and isinstance(value, str):
                 current[key] = value
             else:
                 current.pop(key, None)

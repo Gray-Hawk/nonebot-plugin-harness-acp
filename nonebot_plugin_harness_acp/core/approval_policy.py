@@ -1,4 +1,4 @@
-"""三层审批策略引擎（L1 机械规则 → L2 独立辅助模型 → L3 人工四档 /approve）。
+"""三层审批策略引擎（L1 机械规则 → L2 独立辅助模型 → L3 人工 /allow 与 /deny）。
 
 核心设计原则：
 - 所有 ACP 后端统一在 Candidate._permission_for_turn 入口接入，不写死各家工具名表；

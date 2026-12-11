@@ -367,10 +367,10 @@ class IMTests(unittest.IsolatedAsyncioTestCase):
             try:
                 notice = await asyncio.wait_for(notices.get(), 3)
                 entry, = f.approvals._pending.values()
-                self.assertIn(f'answer {entry.request_id} <JSON 对象>', notice)
-                raw = (f'{f.commands._display_cmd("approve")} answer {entry.request_id} '
+                self.assertIn(f'allow #{entry.approval_id} <JSON 对象>', notice)
+                raw = (f'{f.commands._display_cmd("allow")} #{entry.approval_id} '
                        '{"color":"blue", "note":"contains spaces"}')
-                await f.commands.handle_approve(self.bot, SimpleNamespace(get_user_id=lambda: '55',
+                await f.commands.handle_allow(self.bot, SimpleNamespace(get_user_id=lambda: '55',
                                                 get_plaintext=lambda: raw), None)
                 result = await task
                 self.assertFalse(result.parse_failed)

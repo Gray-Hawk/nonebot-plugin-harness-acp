@@ -647,7 +647,7 @@ YAML_SPECS: dict[str, list[Any]] = {
             "approval_expiry_sec",
             300,
             [
-                "挂起的工具权限审批（/approve）有效期（秒），默认 300；超时自动作废。",
+                "挂起的工具权限审批（/allow、/deny）有效期（秒），默认 300；超时自动作废。",
             ],
             type_="int",
         ),
@@ -906,7 +906,7 @@ YAML_SPECS: dict[str, list[Any]] = {
     ],
     "approval_policy.yaml": [
         _Header([
-            "# 三层工具审批策略配置（approval_policy.yaml）：L1 机械规则 → L2 独立辅助模型 → L3 人工四档 /approve。",
+            "# 三层工具审批策略配置（approval_policy.yaml）：L1 机械规则 → L2 独立辅助模型 → L3 人工 /allow 与 /deny。",
             "# 落位：<AGENT_PLUGIN_CUSTOM_DIR>/approval_policy.yaml（未配置该目录时用 localstore 插件数据目录）。",
             "# 加载：启动缓存 + 管理员 /reload-config 手动热载；L2 模型共用启动项 AGENT_AUX_MODEL。",
         ]),
@@ -914,7 +914,7 @@ YAML_SPECS: dict[str, list[Any]] = {
             "enabled",
             True,
             [
-                "三层审批策略总开关：true = 启用 L1/L2/L3 分层审批与 24h 会话记忆；false = 全部权限请求直通人工 /approve。",
+                "三层审批策略总开关：true = 启用 L1/L2/L3 分层审批与 24h 会话记忆；false = 全部权限请求直通人工审批。",
             ],
             type_="bool",
         ),

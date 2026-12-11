@@ -81,6 +81,23 @@ def peek_acp_permission(token: str) -> PendingApproval | None:
     return None
 
 
+def peek_by_approval_id(approval_id: int) -> PendingApproval | None:
+    """按审批短序号（如 #1）查找未过期的挂起审批。"""
+    entry = _pending.get(approval_id)
+    if entry is None:
+        return None
+    if entry.expired:
+        acknowledge(entry.approval_id)
+        return None
+    return entry
+
+
+def list_active_pending() -> list[PendingApproval]:
+    """清理过期条目后按序号升序返回全部活跃挂起审批。"""
+    drop_expired()
+    return [entry for _, entry in sorted(_pending.items())]
+
+
 def acknowledge(approval_id: int) -> None:
     """应答成功后删单(不存在的 id 安全 no-op)。"""
     _pending.pop(approval_id, None)
@@ -118,16 +135,40 @@ def _approve_prefix() -> str:
 def build_admin_notice(entry: PendingApproval) -> str:
     """管理员私聊通知文本(纯函数,离线可测)。"""
     prefix = _approve_prefix()
-    commands = []
+    commands: list[str] = []
+    hint = ""
     if entry.run_id == entry.request_id and is_acp_approval_id(entry.request_id):
-        commands = [f"{prefix}approve {choice} {entry.request_id}" + (' <JSON 对象>' if choice == 'answer' else '')
-                    for choice in entry.choices]
-    return "\n".join([
-        f"⚠️ 审批请求 #{entry.approval_id}", f"来源: {entry.scope_desc}",
-        f"命令: {entry.command or '(无命令详情)'}", f"选项: {' / '.join(entry.choices)}",
-        *(["复制其中一条完整命令：", *commands] if commands else []),
-        f"(约 {_approval_expiry_sec()}s 不答自动超时拒绝)",
-    ])
+        choice_set = set(entry.choices)
+        aid = entry.approval_id
+        if "answer" in choice_set:
+            commands = [
+                f"{prefix}allow #{aid} <JSON 对象>",
+                f"{prefix}deny #{aid}",
+            ]
+        else:
+            if "once" in choice_set or "session" in choice_set or "always" in choice_set:
+                commands.append(f"{prefix}allow #{aid}")
+            if "session" in choice_set or "always" in choice_set or len(choice_set) > 1:
+                commands.append(f"{prefix}allow all")
+            if "deny" in choice_set or "deny_all" in choice_set:
+                commands.append(f"{prefix}deny #{aid}")
+                commands.append(f"{prefix}deny all")
+            if "session" in choice_set or "deny_all" in choice_set:
+                hint = f"说明: #{aid} 仅本次，all 作用于本次会话 24h"
+            elif commands:
+                hint = f"说明: #{aid} 仅本次，all 作用于全部当前挂起"
+    lines = [
+        f"⚠️ 审批请求 #{entry.approval_id}",
+        f"来源: {entry.scope_desc}",
+        f"命令: {entry.command or '(无命令详情)'}",
+    ]
+    if commands:
+        lines.append("回复以下命令：")
+        lines.extend(commands)
+    if hint:
+        lines.append(hint)
+    lines.append(f"(约 {_approval_expiry_sec()}s 不答自动超时拒绝)")
+    return "\n".join(lines)
 
 
 def admin_user_ids(admin_users: set[str], adapter_name: str) -> list[str]:

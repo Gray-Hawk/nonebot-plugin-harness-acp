@@ -22,7 +22,7 @@ transport_error_fallback_text: ''
 # /help 菜单自定义头尾模板文件路径；中间命令清单由插件自动生成，留空使用内置菜单。
 help_menu_file: ''
 
-# 挂起的工具权限审批（/approve）有效期（秒），默认 300；超时自动作废。
+# 挂起的工具权限审批（/allow、/deny）有效期（秒），默认 300；超时自动作废。
 approval_expiry_sec: 300
 
 # 注入模型上下文的时间戳时区（IANA 时区名，如 Asia/Shanghai）；留空使用运行主机本地时区。

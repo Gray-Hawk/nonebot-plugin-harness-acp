@@ -51,11 +51,11 @@ class ApprovalAcknowledgementTests(IsolatedAsyncioTestCase):
                 turn = asyncio.create_task(self._run(is_private=True))
                 try:
                     notice = await asyncio.wait_for(notices.get(), 2)
-                    prefix = f'{commands._display_cmd("approve")} once '
+                    prefix = f'{commands._display_cmd("allow")} #'
                     command = next(line for line in notice.splitlines() if line.startswith(prefix))
                     event = SimpleNamespace(get_user_id=lambda: '55', get_plaintext=lambda: command)
                     # Must return to the admin while the real native RPC still has no response.
-                    await asyncio.wait_for(commands.handle_approve(self.bot, event, None), 2)
+                    await asyncio.wait_for(commands.handle_allow(self.bot, event, None), 2)
                     await asyncio.wait_for(native_request.wait(), 2)
                     (admin_reply,) = [text for recipient, text in self.sent if recipient == '55']
                     self.assertIsNone(next(iter(fixture.approvals._pending.values()), None))

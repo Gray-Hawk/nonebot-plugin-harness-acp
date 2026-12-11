@@ -570,9 +570,9 @@ class HostHandlerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((reply['id'], reply['result']['outcome']), (18, {'outcome': 'selected', 'optionId': 'yes'}))
             await self._finish_peer(ws)
 
-        def event(tail):
-            return SimpleNamespace(get_user_id=lambda: '55',
-                                   get_plaintext=lambda: f'{commands._display_cmd("approve")} {tail}')
+        def event(verb, tail=''):
+            text = f'{commands._display_cmd(verb)} {tail}'.strip()
+            return SimpleNamespace(get_user_id=lambda: '55', get_plaintext=lambda: text)
 
         cmd_target = commands.alconna.Target('55', private=True)
         with patch.object(feedback, 'load_user_lists', return_value=SimpleNamespace(admin_users={'onebotv11:55'})), \
@@ -590,16 +590,16 @@ class HostHandlerTests(unittest.IsolatedAsyncioTestCase):
                     retired.set()
                     await asyncio.wait_for(verified.wait(), 2)
                     self.assertIs(approvals.peek_acp_permission(second.request_id), second)
-                    old_command = first_notice.split(f'{commands._display_cmd("approve")} ')[1].splitlines()[0]
-                    await commands.handle_approve(self.bot, event(old_command), None)
+                    old_command = first_notice.split(f'{commands._display_cmd("allow")} ')[1].splitlines()[0]
+                    await commands.handle_allow(self.bot, event('allow', old_command), None)
                     self.assertIs(approvals.peek_acp_permission(second.request_id), second, 'retired notice selected a different request')
-                    self.assertEqual(old_command, f'once {first.request_id}')
-                    await commands.handle_approve(self.bot, event('once'), None)
+                    self.assertEqual(old_command, f'#{first.approval_id}')
+                    await commands.handle_allow(self.bot, event('allow'), None)
                     self.assertIs(approvals.peek_acp_permission(second.request_id), second, 'bare command selected an ACP request')
-                    await commands.handle_approve(self.bot, event(f'always {second.request_id}'), None)
-                    self.assertIs(approvals.peek_acp_permission(second.request_id), second, 'unsupported option consumed the approval')
-                    self.assertIn(f'{commands._display_cmd("approve")} once {second.request_id}', second_notice.splitlines())
-                    await commands.handle_approve(self.bot, event(f'once {second.request_id}'), None)
+                    await commands.handle_allow(self.bot, event('allow', f'#{second.approval_id} extra'), None)
+                    self.assertIs(approvals.peek_acp_permission(second.request_id), second, 'invalid extra arg consumed the approval')
+                    self.assertIn(f'{commands._display_cmd("allow")} #{second.approval_id}', second_notice.splitlines())
+                    await commands.handle_allow(self.bot, event('allow', f'#{second.approval_id}'), None)
                     self.assertIsNone(next(iter(approvals._pending.values()), None))
                     self.assertIsNotNone((await chat).run_id)
                 finally:

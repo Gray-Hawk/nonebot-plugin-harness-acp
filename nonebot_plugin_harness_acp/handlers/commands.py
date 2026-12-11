@@ -21,10 +21,13 @@ from ..config import plugin_config
 from ..core.acp_client import acp_client
 from ..core.inflight import make_inflight_key
 from ..core.log_throttle import throttled_info
-from ..core.approvals import is_acp_approval_id, peek_acp_permission
-from ..core.approvals import pending_count as approvals_pending_count
-from ..core.approvals import acknowledge as approvals_acknowledge
-from ..core.approvals import answer_lock as approvals_answer_lock
+from ..core.approvals import (
+    acknowledge as approvals_acknowledge,
+    answer_lock as approvals_answer_lock,
+    list_active_pending as approvals_list_active,
+    peek_by_approval_id as approvals_peek_by_id,
+    pending_count as approvals_pending_count,
+)
 from ..core import platform_compat
 from ..core.chat_config import idle_actions_enabled, load_chat_config
 from ..core.fault_breaker import group_fault_breaker
@@ -56,8 +59,8 @@ def _display_cmd(name: str) -> str:
 def _tail_args(raw: str) -> str:
     """从命令消息纯文本剥余文(命令头一段 + 可能存在的寻址前缀一段)。
 
-    带前缀时 plaintext 形如 "/mybot approve once <token>",余文从第三段起;
-    空前缀照旧 "/approve once <token>" 余文从第二段起。无多余文返回空串。
+    带前缀时 plaintext 形如 "/mybot allow #1",余文从第三段起;
+    空前缀照旧 "/allow #1" 余文从第二段起。无多余文返回空串。
     """
     idx = 2 if CMD_PREFIX else 1
     parts = raw.split(maxsplit=idx)
@@ -597,65 +600,6 @@ async def handle_reload_config(bot: Bot, event: Event, matcher: Matcher):
         await alconna.UniMessage(message).send(target=target, bot=bot)
 
 
-# --- /approve(阶段3c,管理员应答挂起审批) ---
-approve_command = _on_bridge_command("approve")
-
-
-@approve_command.handle()
-async def handle_approve(bot: Bot, event: Event, matcher: Matcher, args: alconna.UniMessage | None = None):
-    """Answer the live ACP request identified by the exact token."""
-    target = alconna.get_target()
-    if not check_isolation(event, target):
-        matcher.skip()
-    adapter_name = get_adapter_name(target)
-    user_id = event.get_user_id() or ""
-    if not _is_admin(adapter_name, user_id):
-        logger.debug(f"[ACP] /approve silent skip for {adapter_name}:{user_id}")
-        return
-    # nonebot on_command 的参数在 event 余文里;手剥比引 CommandArg 少一层适配器依赖
-    raw = ""
-    try:
-        raw = event.get_plaintext().strip()
-    except Exception:
-        pass
-    # get_plaintext 含命令本体(/approve xxx),剥掉命令头与寻址前缀取余文
-    parts = _tail_args(raw).split(maxsplit=2)
-    choice = parts[0].lower() if parts else ""
-    token = parts[1] if len(parts) >= 2 else None
-    form = choice == 'answer' and target.private and len(parts) == 3
-    if (not form and (choice not in {"once", "session", "always", "deny", "deny_all"} or len(parts) > 2)
-            or (token is not None and not is_acp_approval_id(token))):
-        await alconna.UniMessage(
-            f"用法: {_display_cmd('approve')} <once|session|deny|deny_all> <ACP token>"
-            f"(当前挂起 {approvals_pending_count()} 条)"
-        ).send(target=target, bot=bot)
-        return
-    if token is None:
-        await alconna.UniMessage("ACP 审批需要通知中该请求的完整命令。").send(target=target, bot=bot)
-        return
-    # 看→答→删全程持锁,两把并发 /approve 不会 peek 到同一条目
-    async with approvals_answer_lock:
-        entry = peek_acp_permission(token)
-        if entry is not None:
-            ok, msg = await acp_client.respond_approval(
-                run_id=entry.run_id,
-                choice=f'answer {parts[2]}' if form else choice,
-                request_id=entry.request_id,
-            )
-            if ok:
-                # 先应答后删单——失败留单,管理员可重试
-                approvals_acknowledge(entry.approval_id)
-    if entry is None:
-        await alconna.UniMessage("当前没有挂起的审批(可能已超时自动拒绝)").send(target=target, bot=bot)
-        return
-    if ok:
-        await alconna.UniMessage(
-            f"审批 #{entry.approval_id} 已在本地记录选择: {msg}（未确认 ACP 处理结果）"
-        ).send(target=target, bot=bot)
-    else:
-        await alconna.UniMessage(f"审批 #{entry.approval_id} 应答失败: {msg}(可能已超时或已被应答;条目保留,可重试)").send(target=target, bot=bot)
-
-
 # --- /resume-groups（手动解除群聊故障熔断） ---
 resume_groups_command = _on_bridge_command("resume-groups")
 
@@ -676,3 +620,156 @@ async def handle_resume_groups(bot: Bot, event: Event, matcher: Matcher):
         await alconna.UniMessage("已手动解除群聊故障熔断，群聊激活已恢复。").send(target=target, bot=bot)
     else:
         await alconna.UniMessage("当前群聊激活处于正常状态，未触发故障熔断。").send(target=target, bot=bot)
+
+
+# --- /allow 与 /deny（管理员审批应答，支持 #序号 与 all） ---
+allow_command = _on_bridge_command("allow")
+deny_command = _on_bridge_command("deny")
+
+
+def _parse_short_approval_target(raw_tail: str) -> tuple[str, int | None, str]:
+    """解析 /allow 或 /deny 的余文：返回 ('all'|'id'|'invalid', approval_id, extra)。
+
+    单条审批必须显式指定序号（#1 或 1），不接受裸命令，避免并发超时后误批另一条挂起请求；
+    批量操作统一使用 all（不带序号）。
+    """
+    text = (raw_tail or "").strip()
+    if not text:
+        return "invalid", None, ""
+    parts = text.split(maxsplit=1)
+    head = parts[0].strip()
+    extra = parts[1].strip() if len(parts) > 1 else ""
+    if head.lower() == "all":
+        if extra:
+            return "invalid", None, ""
+        return "all", None, ""
+    num = head[1:] if head.startswith("#") else head
+    if num.isdigit() and int(num) > 0:
+        return "id", int(num), extra
+    return "invalid", None, ""
+
+
+async def _handle_short_approval(bot: Bot, event: Event, matcher: Matcher, *, verb: str) -> None:
+    target = alconna.get_target()
+    if not check_isolation(event, target):
+        matcher.skip()
+    adapter_name = get_adapter_name(target)
+    user_id = event.get_user_id() or ""
+    if not _is_admin(adapter_name, user_id):
+        logger.debug(f"[ACP] /{verb} silent skip for {adapter_name}:{user_id}")
+        return
+    raw = ""
+    try:
+        raw = event.get_plaintext().strip()
+    except Exception:
+        pass
+    mode, aid, extra = _parse_short_approval_target(_tail_args(raw))
+    is_allow = verb == "allow"
+    if mode == "invalid" or (not is_allow and extra):
+        active = approvals_list_active()
+        ids_hint = "：" + "、".join(f"#{e.approval_id}" for e in active) if active else ""
+        await alconna.UniMessage(
+            f"用法: {_display_cmd(verb)} #<序号> 或 {_display_cmd(verb)} all"
+            f"（当前挂起 {len(active)} 条{ids_hint}）"
+        ).send(target=target, bot=bot)
+        return
+
+    if mode == "all":
+        done_ids: list[int] = []
+        skipped_forms: list[int] = []
+        failed_msgs: list[str] = []
+        async with approvals_answer_lock:
+            entries = approvals_list_active()
+            for entry in entries:
+                if is_allow and "answer" in entry.choices:
+                    skipped_forms.append(entry.approval_id)
+                    continue
+                if is_allow:
+                    choice = (
+                        "session" if "session" in entry.choices
+                        else ("always" if "always" in entry.choices else "once")
+                    )
+                else:
+                    choice = "deny_all" if "deny_all" in entry.choices else "deny"
+                ok, msg = await acp_client.respond_approval(
+                    run_id=entry.run_id, choice=choice, request_id=entry.request_id
+                )
+                if ok:
+                    approvals_acknowledge(entry.approval_id)
+                    done_ids.append(entry.approval_id)
+                else:
+                    failed_msgs.append(f"#{entry.approval_id}:{msg}")
+        if not done_ids and not failed_msgs and not skipped_forms:
+            await alconna.UniMessage("当前没有挂起的审批。").send(target=target, bot=bot)
+            return
+        lines: list[str] = []
+        if done_ids:
+            ids_text = "、".join(f"#{i}" for i in done_ids)
+            action_text = "已放行并启用会话 24h 自动放行" if is_allow else "已拒绝并启用会话 24h 全部拒绝"
+            lines.append(f"{action_text}：{ids_text}（未确认 ACP 处理结果）")
+        if skipped_forms:
+            form_ids = "、".join(f"#{i}" for i in skipped_forms)
+            lines.append(f"以下表单审批需在私聊附带 JSON 单独应答：{form_ids}")
+        if failed_msgs:
+            lines.append("部分应答失败：" + "；".join(failed_msgs))
+        await alconna.UniMessage("\n".join(lines)).send(target=target, bot=bot)
+        return
+
+    # 按明确序号应答单条审批（看→答→删全程持锁，避免并发重复消费）
+    assert aid is not None
+    validation_error = ""
+    ok = False
+    msg = ""
+    async with approvals_answer_lock:
+        entry = approvals_peek_by_id(aid)
+        if entry is not None:
+            is_form = "answer" in entry.choices
+            if is_form and is_allow:
+                if not target.private or not extra:
+                    validation_error = (
+                        f"表单审批 #{entry.approval_id} 需在私聊附带 JSON 对象："
+                        f"{_display_cmd('allow')} #{entry.approval_id} <JSON 对象>"
+                    )
+                else:
+                    choice = f"answer {extra}"
+            elif extra:
+                validation_error = (
+                    f"用法: {_display_cmd(verb)} #{entry.approval_id} 或 {_display_cmd(verb)} all"
+                )
+            else:
+                choice = "once" if is_allow else "deny"
+                if choice not in entry.choices:
+                    validation_error = f"审批 #{entry.approval_id} 不支持选项 {choice}"
+            if not validation_error:
+                ok, msg = await acp_client.respond_approval(
+                    run_id=entry.run_id, choice=choice, request_id=entry.request_id
+                )
+                if ok:
+                    # 先应答后删单——失败留单，管理员可重试
+                    approvals_acknowledge(entry.approval_id)
+    if entry is None:
+        await alconna.UniMessage("当前没有挂起的审批(可能已超时自动拒绝)").send(target=target, bot=bot)
+        return
+    if validation_error:
+        await alconna.UniMessage(validation_error).send(target=target, bot=bot)
+        return
+    if ok:
+        await alconna.UniMessage(
+            f"审批 #{entry.approval_id} 已在本地记录选择: {msg}（未确认 ACP 处理结果）"
+        ).send(target=target, bot=bot)
+    else:
+        await alconna.UniMessage(
+            f"审批 #{entry.approval_id} 应答失败: {msg}(可能已超时或已被应答;条目保留,可重试)"
+        ).send(target=target, bot=bot)
+
+
+@allow_command.handle()
+async def handle_allow(bot: Bot, event: Event, matcher: Matcher):
+    """同意挂起审批：/allow #1 或 /allow all。"""
+    await _handle_short_approval(bot, event, matcher, verb="allow")
+
+
+@deny_command.handle()
+async def handle_deny(bot: Bot, event: Event, matcher: Matcher):
+    """拒绝挂起审批：/deny #1 或 /deny all。"""
+    await _handle_short_approval(bot, event, matcher, verb="deny")

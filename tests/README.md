@@ -26,6 +26,6 @@ RELEASE_BUILD_PYTHON=/path/to/build-venv/bin/python \
 
 在同一隔离环境运行 `python -B -m unittest -v tests.test_milky_file_transfer tests.test_video_file_ref` 可同时检查文件、视频与双协议重投，不需要连接真实 QQ 或 CDN。文件用例覆盖入库与 `m:id#fN` 呈递、同序号会话隔离、重投去重、通知先后次序、重开数据库后按原接收 bot 刷新 URL、权限拒绝及下载字节的 SHA-256。
 
-`CommandReplayMatrixTests` 用同一组断言检查 OneBot v11 和 Milky 的群聊／私聊，覆盖同一个 Event 重投、同一平台 JSON 重新解析和文件持久查重。载荷用例经过真实适配器的 `json_to_event` 与 `Bot.handle_event`，按感知 → 命令 → 聊天的顺序运行真实 matcher。检查 `/clear`、`/stop`、`/acp-status`、`/reload-config`、`/approve` 的执行和回复次数，以及群聊 `/clear` 并发水位、权限、别名、引用、普通文本和缺少入库回执的首次命令。OneBot 用接收 bot、会话和平台消息 ID 确认重投；Milky 用接收 bot、场景、会话、发送者、序号、消息时间和原始消息段识别重投，不凭裸序号拦截其他消息。
+`CommandReplayMatrixTests` 用同一组断言检查 OneBot v11 和 Milky 的群聊／私聊，覆盖同一个 Event 重投、同一平台 JSON 重新解析和文件持久查重。载荷用例经过真实适配器的 `json_to_event` 与 `Bot.handle_event`，按感知 → 命令 → 聊天的顺序运行真实 matcher。检查 `/clear`、`/stop`、`/acp-status`、`/reload-config`、`/allow`、`/deny` 的执行和回复次数，以及群聊 `/clear` 并发水位、权限、别名、引用、普通文本和缺少入库回执的首次命令。OneBot 用接收 bot、会话和平台消息 ID 确认重投；Milky 用接收 bot、场景、会话、发送者、序号、消息时间和原始消息段识别重投，不凭裸序号拦截其他消息。
 
 引用用例还分别让首投或重投查询超时，并在聊天异步提取引用时并发重投同一载荷，核对命令和聊天不会对同一投递各执行一次。未触发聊天的群聊消息仍可在引用恢复后进入命令，但不会只因群聊后来开窗而作为聊天重投；不同 ID 的正常命令继续推进截断水位。

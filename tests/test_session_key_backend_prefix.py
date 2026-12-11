@@ -135,13 +135,15 @@ class IndependentControlTests(unittest.IsolatedAsyncioTestCase):
 
         first, second = "acp-" + "1" * 32, "acp-" + "2" * 32
         self.enterContext(patch.object(approvals, "_pending", {}))
-        for token in (first, second):
+        entries = [
             approvals.add_pending(run_id=token, request_id=token, adapter="onebotv11",
                                   scope_desc="fixture", command="fixture", choices=["once"])
+            for token in (first, second)
+        ]
         respond = Mock(return_value=(True, "ok"))
         self.enterContext(patch.object(self.commands.acp_client, "_acp_host", SimpleNamespace(respond=respond)))
         http_send = self.enterContext(patch('httpx.AsyncClient.send', side_effect=AssertionError("not an HTTP operation")))
-        await self._handle(self.commands.handle_approve, f"/approve once {second}")
+        await self._handle(self.commands.handle_allow, f"/allow #{entries[1].approval_id}")
         http_send.assert_not_called()
         respond.assert_called_once_with(second, second, "once")
         self.assertIsNotNone(approvals.peek_acp_permission(first))

@@ -755,18 +755,18 @@ class MilkyFileTransferTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_group_command_file_replay(command_segment('reload-config'), reload_config, send)
         self.assertEqual(stickers.reload.call_count, 2)
 
-    async def test_real_approve_file_replay_cannot_retry_live_request(self):
-        _, send = self.install_command_matchers(commands.approve_command, admin=True)
+    async def test_real_allow_file_replay_cannot_retry_live_request(self):
+        _, send = self.install_command_matchers(commands.allow_command, admin=True)
         self.enterContext(patch.object(approvals, '_pending', {}))
         token = 'acp-' + '0' * 32  # Synthetic exact-token correlation fixture.
-        approvals.add_pending(
+        entry = approvals.add_pending(
             run_id=token, request_id=token, adapter='milky', scope_desc='fixture',
             command='fixture action', choices=['once'],
         )
         # A transient failure leaves the request live. Only a new command may retry it.
         respond = AsyncMock(side_effect=[(False, 'fixture failure'), (True, 'once')])
         self.enterContext(patch.object(commands.acp_client, 'respond_approval', respond))
-        await self.assert_group_command_file_replay(command_segment('approve', f'once {token}'), respond, send)
+        await self.assert_group_command_file_replay(command_segment('allow', f'#{entry.approval_id}'), respond, send)
         expected = call(run_id=token, choice='once', request_id=token)
         self.assertEqual(respond.await_args_list, [expected, expected])
         self.assertIsNone(approvals.peek_acp_permission(token))
@@ -839,7 +839,7 @@ class CommandReplayMatrixTests(unittest.IsolatedAsyncioTestCase):
         matchers = {
             1: [message_perception.perception_message],
             88: [commands.clear_command, commands.stop_command, commands.status_command,
-                 commands.reload_config_command, commands.approve_command, commands.help_command],
+                 commands.reload_config_command, commands.allow_command, commands.deny_command, commands.help_command],
             98: [message.receive_message],
         }
         for obj, name, value in [
@@ -944,18 +944,19 @@ class CommandReplayMatrixTests(unittest.IsolatedAsyncioTestCase):
             verify = lambda n: self.assertEqual(stickers.reload.call_count, n)
         else:
             token = 'acp-' + '1' * 32
-            args = f' once {token}'
-            approvals.add_pending(
+            entry = approvals.add_pending(
                 run_id=token, request_id=token, adapter=adapter, scope_desc='fixture',
-                command='fixture action', choices=['once'],
+                command='fixture action', choices=['once', 'deny'],
             )
+            args = f' #{entry.approval_id}'
+            expected_choice = 'once' if command == 'allow' else 'deny'
             # An unsuccessful attempt leaves a live request, so ACK/removal
             # cannot by itself hide a duplicate attempt during the replay.
-            mock = AsyncMock(side_effect=[(False, 'fixture failure'), (True, 'once')])
+            mock = AsyncMock(side_effect=[(False, 'fixture failure'), (True, expected_choice)])
             self.enterContext(patch.object(commands.acp_client, 'respond_approval', mock))
 
             def verify(n):
-                self.assertEqual(mock.await_args_list, [call(run_id=token, choice='once', request_id=token)] * n)
+                self.assertEqual(mock.await_args_list, [call(run_id=token, choice=expected_choice, request_id=token)] * n)
                 self.assertEqual(approvals.peek_acp_permission(token) is not None, n < 2)
         return commands._display_cmd(command) + args, mock, verify
 
@@ -1029,11 +1030,11 @@ class CommandReplayMatrixTests(unittest.IsolatedAsyncioTestCase):
     async def test_onebot_private_reload_config(self):
         await self.assert_replay('onebotv11', True, 'reload-config')
 
-    async def test_onebot_group_approve(self):
-        await self.assert_replay('onebotv11', False, 'approve')
+    async def test_onebot_group_allow(self):
+        await self.assert_replay('onebotv11', False, 'allow')
 
-    async def test_onebot_private_approve(self):
-        await self.assert_replay('onebotv11', True, 'approve')
+    async def test_onebot_private_allow(self):
+        await self.assert_replay('onebotv11', True, 'allow')
 
     async def test_milky_group_clear(self):
         await self.assert_replay('milky', False, 'clear')
@@ -1053,11 +1054,11 @@ class CommandReplayMatrixTests(unittest.IsolatedAsyncioTestCase):
     async def test_milky_private_reload_config(self):
         await self.assert_replay('milky', True, 'reload-config')
 
-    async def test_milky_group_approve(self):
-        await self.assert_replay('milky', False, 'approve')
+    async def test_milky_group_allow(self):
+        await self.assert_replay('milky', False, 'allow')
 
-    async def test_milky_private_approve(self):
-        await self.assert_replay('milky', True, 'approve')
+    async def test_milky_private_allow(self):
+        await self.assert_replay('milky', True, 'allow')
 
     async def assert_clear_without_receipt(self, adapter):
         text, effect, _ = self.effect('clear', adapter)
@@ -1143,7 +1144,7 @@ class CommandReplayMatrixTests(unittest.IsolatedAsyncioTestCase):
         denied_scope = {'user': PEER + 1} if private else {'group': self.GROUP + 1}
         denied = self.event(adapter, private, 'fixture', **denied_scope)
         self.assertFalse(utils.check_isolation(denied, get_target(denied, self.bots[adapter])))
-        for index, command in enumerate(('clear', 'stop', 'acp-status', 'reload-config', 'approve')):
+        for index, command in enumerate(('clear', 'stop', 'acp-status', 'reload-config', 'allow', 'deny')):
             with self.subTest(command=command):
                 text, effect, _ = self.effect(command, adapter)
 
@@ -1408,7 +1409,7 @@ async def _assert_wire_command(case, adapter, private, command):
 
 for _adapter, _protocol in (('onebot', 'onebotv11'), ('milky', 'milky')):
     for _kind, _private in (('group', False), ('private', True)):
-        for _command in ('clear', 'stop', 'acp-status', 'reload-config', 'approve'):
+        for _command in ('clear', 'stop', 'acp-status', 'reload-config', 'allow', 'deny'):
             _add_wire_case(f'{_adapter}_{_kind}_{_command.replace("-", "_")}',
                            _assert_wire_command, _protocol, _private, _command)
         _add_wire_case(f'{_adapter}_{_kind}_ordinary_text', CommandReplayMatrixTests.assert_wire_ordinary_text,

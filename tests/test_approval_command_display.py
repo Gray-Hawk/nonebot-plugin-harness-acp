@@ -56,16 +56,18 @@ class ApprovalCommandDisplayTests(unittest.TestCase):
         config = SimpleNamespace(bot_name="feiyu", approval_expiry_sec=300)
         with patch.object(misc_config, "load_misc_config", return_value=config):
             text = approvals.build_admin_notice(self._entry())
-        for choice in ("once", "deny"):
-            self.assertIn(f"/feiyu approve {choice} {TOKEN}", text)
-        self.assertNotIn("回复 /approve", text)
+        self.assertIn("/feiyu allow #1", text)
+        self.assertIn("/feiyu allow all", text)
+        self.assertIn("/feiyu deny #1", text)
+        self.assertIn("/feiyu deny all", text)
+        self.assertNotIn("/approve", text)
 
     def test_prefix_takes_first_word_only(self) -> None:
         # 与 handlers.commands 同名口径:bot_name 含空白只取首段。
         config = SimpleNamespace(bot_name="feiyu bot", approval_expiry_sec=300)
         with patch.object(misc_config, "load_misc_config", return_value=config):
             text = approvals.build_admin_notice(self._entry())
-        self.assertIn(f"/feiyu approve once {TOKEN}", text)
+        self.assertIn("/feiyu allow #1", text)
         self.assertNotIn("/feiyu bot", text)
         # 空白回退:空/纯空白 bot_name 仍走旧的裸命令形态。
         self.assertEqual(misc_config.bot_name_prefix("feiyu bot"), "feiyu")
@@ -76,8 +78,8 @@ class ApprovalCommandDisplayTests(unittest.TestCase):
         config = SimpleNamespace(bot_name="", approval_expiry_sec=300)
         with patch.object(misc_config, "load_misc_config", return_value=config):
             text = approvals.build_admin_notice(self._entry())
-        self.assertIn(f"/approve once {TOKEN}", text)
-        self.assertIn(f"/approve deny {TOKEN}", text)
+        self.assertIn("/allow #1", text)
+        self.assertIn("/deny #1", text)
         self.assertNotIn("feiyu", text)
 
     def test_reload_config_keeps_notice_prefix_until_restart(self) -> None:
@@ -93,7 +95,7 @@ class ApprovalCommandDisplayTests(unittest.TestCase):
             # 启动:matcher 与通知共用这一份定型值。
             self.assertEqual(misc_config.startup_command_prefix(), "old")
             before = approvals.build_admin_notice(self._entry())
-            self.assertIn(f"/old approve once {TOKEN}", before)
+            self.assertIn("/old allow #1", before)
 
             # /reload-config 换成 new / 空串:快照换了,前缀和通知都不许动。
             for new in ("new", ""):
@@ -107,14 +109,14 @@ class ApprovalCommandDisplayTests(unittest.TestCase):
             # 重启=新进程重新定型:这时才轮到快照里的名字(此刻是空串,旧直连形态)。
             misc_config.startup_command_prefix.cache_clear()
             self.assertEqual(misc_config.startup_command_prefix(), "")
-            self.assertIn(f"/approve once {TOKEN}", approvals.build_admin_notice(self._entry()))
+            self.assertIn("/allow #1", approvals.build_admin_notice(self._entry()))
 
             # 空串再改回 new 后重启:新名字生效。
             path.write_text("bot_name: 'new'\n", encoding="utf-8")
             self.assertTrue(reload_stores((store,)).ok)
             misc_config.startup_command_prefix.cache_clear()
             self.assertEqual(misc_config.startup_command_prefix(), "new")
-            self.assertIn(f"/new approve once {TOKEN}", approvals.build_admin_notice(self._entry()))
+            self.assertIn("/new allow #1", approvals.build_admin_notice(self._entry()))
 
     def test_matcher_and_notice_share_one_startup_prefix_source(self) -> None:
         """handlers.commands 的注册前缀与审批通知读同一处,防止再次分叉。"""

@@ -435,6 +435,124 @@ class TestCandidateFourChoicesAndMasterOnlyNotify(unittest.IsolatedAsyncioTestCa
             await cb({"run_id": "acp-" + "a" * 32, "request_id": "acp-" + "a" * 32, "command": "x", "choices": ["once", "deny"]})
         self.assertEqual(captured, [{"milky:100001"}])
 
+    async def test_session_patch_tool_preview_preserves_agy_fields_for_l1(self) -> None:
+        from nonebot_plugin_harness_acp.core.acp.session import Session
+        sess = Session()
+        patched = sess.patch_tool_preview({
+            "toolCallId": "call_1",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "sudo id",
+            "rawInput": {"CommandLine": "sudo id", "Cwd": "/tmp"},
+        })
+        self.assertEqual(patched.get("kind"), "execute")
+        self.assertEqual((patched.get("rawInput") or {}).get("CommandLine"), "sudo id")
+        normalized = {
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+            "title": patched.get("title"),
+            "subject": {"type": "tool_call", "toolCall": patched},
+        }
+        l2_mock = AsyncMock()
+        lists = UserLists(admin_users={"milky:100001"}, master_users={"milky:100001"})
+        with patch("nonebot_plugin_harness_acp.utils.load_user_lists", return_value=lists):
+            act, reason = await ap.evaluate_permission(
+                session_key="sess-g-sudo",
+                adapter_name="milky",
+                is_private=False,
+                user_id="300001",
+                group_id="200001",
+                preview_text=_permission_preview(normalized, ""),
+                params=normalized,
+                cfg=ap.ApprovalPolicyConfig(),
+                aux_asker=l2_mock,
+            )
+        self.assertEqual(act, "escalate")
+        self.assertIn("L1", reason)
+        l2_mock.assert_not_awaited()
+
+    async def test_short_approval_notice_parser_and_batch_commands(self) -> None:
+        from nonebot_plugin_harness_acp.core import approvals, misc_config
+        from nonebot_plugin_harness_acp.handlers import commands as cmd_mod
+
+        self.assertFalse(hasattr(cmd_mod, "approve_command"))
+        self.assertFalse(hasattr(cmd_mod, "handle_approve"))
+
+        token = "acp-" + "b" * 32
+        entry = approvals.PendingApproval(
+            approval_id=3,
+            run_id=token,
+            request_id=token,
+            adapter="milky",
+            scope_desc="群 200001",
+            command="sudo id",
+            choices=["once", "session", "deny", "deny_all"],
+        )
+        misc_config.startup_command_prefix.cache_clear()
+        self.addCleanup(misc_config.startup_command_prefix.cache_clear)
+        with patch.object(misc_config, "load_misc_config", return_value=SimpleNamespace(bot_name="mybot", approval_expiry_sec=300)):
+            notice = approvals.build_admin_notice(entry)
+        self.assertIn("/mybot allow #3", notice)
+        self.assertIn("/mybot allow all", notice)
+        self.assertIn("/mybot deny #3", notice)
+        self.assertIn("/mybot deny all", notice)
+        self.assertNotIn("/approve", notice)
+        self.assertNotIn(token, notice)
+
+        self.assertEqual(cmd_mod._parse_short_approval_target("#3"), ("id", 3, ""))
+        self.assertEqual(cmd_mod._parse_short_approval_target("3"), ("id", 3, ""))
+        self.assertEqual(cmd_mod._parse_short_approval_target("#3 {\"k\": 1}"), ("id", 3, "{\"k\": 1}"))
+        self.assertEqual(cmd_mod._parse_short_approval_target("all"), ("all", None, ""))
+        self.assertEqual(cmd_mod._parse_short_approval_target("ALL"), ("all", None, ""))
+        self.assertEqual(cmd_mod._parse_short_approval_target("all extra"), ("invalid", None, ""))
+        self.assertEqual(cmd_mod._parse_short_approval_target(""), ("invalid", None, ""))
+        self.assertEqual(cmd_mod._parse_short_approval_target("foo bar"), ("invalid", None, ""))
+
+        # /allow all 与 /deny all 批量处理并下发 session / deny_all
+        t1, t2 = "acp-" + "c" * 32, "acp-" + "d" * 32
+        sent: list[str] = []
+
+        async def fake_send(self_msg, **kwargs):
+            sent.append(str(self_msg))
+
+        respond = AsyncMock(return_value=(True, "session"))
+        target = cmd_mod.alconna.Target("100001", private=True)
+        with (
+            patch.object(approvals, "_pending", {}),
+            patch.object(cmd_mod.alconna, "get_target", return_value=target),
+            patch.object(cmd_mod, "check_isolation", return_value=True),
+            patch.object(cmd_mod, "_is_admin", return_value=True),
+            patch.object(cmd_mod.acp_client, "respond_approval", respond),
+            patch.object(cmd_mod.alconna.UniMessage, "send", fake_send),
+        ):
+            approvals.add_pending(
+                run_id=t1, request_id=t1, adapter="milky", scope_desc="群 200001",
+                command="ls", choices=["once", "session", "deny", "deny_all"],
+            )
+            approvals.add_pending(
+                run_id=t2, request_id=t2, adapter="milky", scope_desc="群 200001",
+                command="pwd", choices=["once", "session", "deny", "deny_all"],
+            )
+            ev = SimpleNamespace(get_user_id=lambda: "100001", get_plaintext=lambda: f"{cmd_mod._display_cmd('allow')} all")
+            await cmd_mod.handle_allow(SimpleNamespace(), ev, None)
+            self.assertEqual(respond.await_count, 2)
+            self.assertEqual([c.kwargs["choice"] for c in respond.await_args_list], ["session", "session"])
+            self.assertEqual(approvals.pending_count(), 0)
+
+            respond.reset_mock()
+            respond.return_value = (True, "deny_all")
+            approvals.add_pending(
+                run_id=t1, request_id=t1, adapter="milky", scope_desc="群 200001",
+                command="sudo id", choices=["once", "session", "deny", "deny_all"],
+            )
+            ev_deny = SimpleNamespace(get_user_id=lambda: "100001", get_plaintext=lambda: f"{cmd_mod._display_cmd('deny')} all")
+            await cmd_mod.handle_deny(SimpleNamespace(), ev_deny, None)
+            self.assertEqual(respond.await_count, 1)
+            self.assertEqual(respond.await_args.kwargs["choice"], "deny_all")
+            self.assertEqual(approvals.pending_count(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

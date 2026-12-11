@@ -64,8 +64,8 @@ AGENT_ACP_ENV='{"HOME":"/path/to/agent-home"}'
 
 1. 先发 `/ping` 与 `/help`：`/ping` 只探测当前 ACP 接入点是否可达，不是完整对话能力认证；`/help` 按当前身份列出可用命令。
 2. 发第一条消息：私聊默认直接响应（`private_trigger: all`）；群聊默认为 `group_trigger: keyword`，支持 `@`/引用机器人，或在消息本体文本中包含 `keywords` 子串（默认 `[/ai]`，不要求在句首，也不扫引用/转发文本）；改为 `group_trigger: at` 时仅认 `@`/引用、不看关键词。以 `ignore_prefix`（默认 `.`）开头的消息会被忽略。
-3. 重置与管理：`/clear` 轮换当前业务会话映射并隔离旧回合投递，不删除历史消息或长期记忆，也不等同于确认远端 `close`；普通用户在群聊的本地 `/clear` 不享有管理员 `/stop` 取消远端回合的权限。管理员操作（如 `/stop`、`/reload-config`、`/acp-status`、`/approve`）仅对 `user_lists.yaml` 中的 `admin_users` 生效，默认空集拒绝全部管理操作；`{adapter}:{id}` 复合键按业务会话域匹配（`onebotv11` / `onebotv12` / `milky` / `icqq` / `qqtpc` 互认，官方 QQ 与其他平台各自隔离）。
-4. 审批应答：ACP 权限请求不会自动批准，而是按同业务会话域私聊通知 `admin_users`（受目标适配器私聊能力与隔离规则约束）。管理员须按提示回复带精确请求 token 的完整命令，如 `/approve <once|session|always|deny> <ACP token>`；插件回复仅表示本地已记录选择，不等同于对端确认。在 `standard_stdio` 协商到 ACP v1 且开启 `AGENT_ACP_ELICITATION_FORM=true` 时，仅允许管理员在私聊里应答有限的非敏感表单，不用于收集凭据。
+3. 重置与管理：`/clear` 轮换当前业务会话映射并隔离旧回合投递，不删除历史消息或长期记忆，也不等同于确认远端 `close`；普通用户在群聊的本地 `/clear` 不享有管理员 `/stop` 取消远端回合的权限。管理员操作（如 `/stop`、`/reload-config`、`/acp-status`、`/allow`、`/deny`）仅对 `user_lists.yaml` 中的 `admin_users` 生效，默认空集拒绝全部管理操作；`{adapter}:{id}` 复合键按业务会话域匹配（`onebotv11` / `onebotv12` / `milky` / `icqq` / `qqtpc` 互认，官方 QQ 与其他平台各自隔离）。
+4. 审批应答：ACP 权限请求按配置通过本地分层审批（L1/L2）或直接按同业务会话域私聊通知管理员（显式配置 `master_users` 时优先通知主人，否则回退 `admin_users`，受目标适配器私聊能力与隔离规则约束）。管理员须按提示回复 `/allow #<序号>`、`/allow all`、`/deny #<序号>` 或 `/deny all`；插件回复仅表示本地已记录选择，不等同于对端确认。在 `standard_stdio` 协商到 ACP v1 且开启 `AGENT_ACP_ELICITATION_FORM=true` 时，仅允许管理员在私聊里通过 `/allow #<序号> <JSON 对象>` 应答有限的非敏感表单，不用于收集凭据。
 
 已绑定的标准 ACP 会话可以由管理员执行对端广告的原生斜杠命令，参数原样透传；未广告就不作为普通聊天发送。压缩等原生命令是否写入由对端决定，NB 不提供只读预览。
 

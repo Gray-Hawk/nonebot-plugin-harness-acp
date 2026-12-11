@@ -99,7 +99,7 @@ class ApprovalNoticeTests(unittest.TestCase):
             with self.subTest(request_id=request_id):
                 entry = approvals.PendingApproval(1, run_id, 'onebotv11', 'chat', 'test', ['once'],
                                                   request_id=request_id)
-                self.assertNotIn('approve', approvals.build_admin_notice(entry))
+                self.assertNotIn('allow #', approvals.build_admin_notice(entry))
 
     def test_retire_removes_exact_token_without_touching_another_request(self):
         with patch.object(approvals, '_pending', {}):
@@ -107,7 +107,7 @@ class ApprovalNoticeTests(unittest.TestCase):
             for token in (a, b):
                 entry = approvals.add_pending(run_id=token, request_id=token, adapter='onebotv11',
                                               scope_desc='chat', command='test', choices=['once'])
-                self.assertIn(f'approve once {token}', approvals.build_admin_notice(entry))
+                self.assertIn(f'allow #{entry.approval_id}', approvals.build_admin_notice(entry))
             approvals.settle_permission(run_id=a, request_id=b)
             self.assertIsNotNone(approvals.peek_acp_permission(a))
             approvals.settle_permission(run_id=a, request_id=a)
