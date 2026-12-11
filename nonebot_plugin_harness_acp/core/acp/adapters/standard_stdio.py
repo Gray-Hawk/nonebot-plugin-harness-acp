@@ -203,7 +203,6 @@ def connection_factory(argv: Sequence[str], cwd: str, overrides: Mapping[str, st
     # Do not pass NB's credentials or configuration into a separate program.
     env = {'PATH': os.defpath, 'LANG': 'C.UTF-8', **overrides}
     selected_version = None
-    uncertain_sessions = set()
 
     async def connect(_url, *, timeout, bearer, on_update, on_permission,
                       _prompt_fingerprints, _foreground_permissions_only,
@@ -221,9 +220,11 @@ def connection_factory(argv: Sequence[str], cwd: str, overrides: Mapping[str, st
                 pipe = await _spawn(argv, cwd, env, timeout)
                 _, hello = await _initialize(pipe, 1, timeout, elicitation_form=elicitation_form)
                 from .v1_stdio import V1Client
+                # 每个存活子进程拥有独立 _uncertain：进程活着时的超时／取消继续锁定，
+                # 旧进程彻底退出重建新进程后允许新消息 resume（绝不自动重放旧消息）。
                 client = V1Client(RPC(pipe, timeout, first_request_id=1, allow_null_reverse_id=True), hello, on_update,
                                   on_permission, _capture_permission, _on_attachment_retired,
-                                  uncertain=uncertain_sessions, elicitation_form=elicitation_form, mcp_server=mcp_server)
+                                  elicitation_form=elicitation_form, mcp_server=mcp_server)
                 selected_version = 1
                 return client
             client = V2Client(RPC(pipe, timeout, first_request_id=1), on_update, on_permission,

@@ -158,6 +158,15 @@ for line in sys.stdin:
                 continue
             if scenario == 'timeout':
                 continue
+            if scenario == 'crash-first':
+                marker = Path(trace).with_suffix('.crashed')
+                if not marker.exists():
+                    marker.write_text('1', encoding='utf-8')
+                    sys.exit(1)
+                prompt_text = params['prompt'][0].get('text', '') if params.get('prompt') else ''
+                update(sid, 'agent_message_chunk', content={'type': 'text', 'text': f'重连后收到:{prompt_text}'})
+                reply(frame, {'stopReason': 'end_turn'})
+                continue
             if scenario in ('multimedia', 'image-only', 'malformed-media'):
                 if scenario != 'image-only':
                     update(sid, 'agent_message_chunk', content={'type': 'text', 'text': '看图'})

@@ -1145,8 +1145,8 @@ class PersistenceTests(AgyAdapterCase):
 
 
 class UncertaintyTests(AgyAdapterCase):
-    async def test_uncertain_survives_client_reconnect(self):
-        """BLOCKER-3：子进程重建后 uncertain 不丢；/clear 后才允许重开。"""
+    async def test_uncertain_blocks_same_live_process_until_clear(self):
+        """存活子进程内发生超时：继续锁定直到 /clear，绝不并发撞车或重放。"""
         from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio import connection_factory
         config = self.configure('timeout', timeout=1)
         connect = connection_factory(config.agent_acp_argv, config.agent_acp_cwd,
@@ -1158,14 +1158,47 @@ class UncertaintyTests(AgyAdapterCase):
                                  idempotency_key='k')
         first = candidate._client
         sid = candidate._session_ids.get('local')
+        self.assertFalse(first.disconnected)
         self.assertIn(sid, first._uncertain)
-        await first.close()  # 模拟子进程消失：下一次聊天会重建客户端
+        # 同一存活子进程上再发消息：必须继续拒接
         with self.assertRaises(CandidateRefusal):
-            await candidate.chat(session_key='local', content='hi', system_prompt='policy',
+            await candidate.chat(session_key='local', content='next', system_prompt='policy',
                                  idempotency_key='k2')
+        self.assertIs(candidate._client, first)
+        methods = [f['method'] for f in self.frames() if 'method' in f]
+        self.assertEqual(methods.count('session/prompt'), 1)
+
+    async def test_dead_process_reconnect_allows_new_message_resume_without_replay(self):
+        """旧子进程确认退出并重建后：绝不重放旧消息，但允许下一条新消息 resume 续聊。"""
+        from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio import connection_factory
+        config = self.configure('crash-first', timeout=2)
+        connect = connection_factory(config.agent_acp_argv, config.agent_acp_cwd,
+                                     {'HOME': str(self.workspace / 'home')})
+        candidate = Candidate('', config.agent_acp_cwd, 2, '', connect=connect)
+        self.addAsyncCleanup(candidate.close)
+        with self.assertRaises(ACPError):
+            await candidate.chat(session_key='local', content='旧消息', system_prompt='policy',
+                                 idempotency_key='k1')
+        first = candidate._client
+        sid = candidate._session_ids.get('local')
+        self.assertTrue(first.disconnected)
+        self.assertIn(sid, first._uncertain)
+
+        # 下一条全新消息触发 Candidate 重建子进程并 session/resume，无需 /clear
+        text, _images = await candidate.chat(
+            session_key='local', content='新消息', system_prompt='policy',
+            idempotency_key='k2',
+        )
         second = candidate._client
         self.assertIsNot(first, second)
-        self.assertIn(sid, second._uncertain)
+        self.assertEqual(candidate._session_ids.get('local'), sid)
+        self.assertNotIn(sid, second._uncertain)
+        self.assertIn('重连后收到:新消息', text)
+        prompts = [f['params']['prompt'][0]['text'] for f in self.frames() if f.get('method') == 'session/prompt']
+        # 严格零重放：旧消息只发过一次，重连后只发了新消息
+        self.assertEqual(prompts, ['旧消息', '新消息'])
+        methods = [f['method'] for f in self.frames() if 'method' in f]
+        self.assertIn('session/resume', methods)
 
 
 class CleanupTests(AgyAdapterCase):

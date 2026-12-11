@@ -56,15 +56,16 @@ def connection_factory(
     ``AGENT_ACP_ENV``，只覆盖进程环境里的同名键。沙箱参数由适配器按 agy 持久
     设置补齐（与旧候选同一实现）。
 
-    ``uncertain_sessions`` 是**连接工厂闭包**里的集合：子进程崩溃后 Candidate 重新
-    调本工厂造新客户端时，同一个集合被带过去——不重放、只有 /clear 能重开的不变量
-    因此不会因为换了一个客户端实例而丢失（与 standard_stdio 同口径）。
+    ``_uncertain`` 作用域绑定在单个存活子进程实例上：同一存活进程里发生超时、
+    取消或缺失终态时，会话保持锁定直到 ``/clear``，防止后台残余工具与新消息撞车；
+    当旧子进程确认退出并由 ``Candidate`` 重建全新子进程后，旧轮次已在进程层终结，
+    新进程以空白 ``_uncertain`` 启动，允许下一条全新消息走 ``session/resume`` 续聊
+    （中断的旧消息绝不自动重放，与 ``standard_stdio`` 同口径）。
     """
     argv = tuple(argv)
     if not argv:
         raise ValueError("agy_stdio requires a non-empty AGENT_ACP_ARGV")
     env_overrides = dict(overrides or {})
-    uncertain_sessions: set[str] = set()
 
     async def connect(_url, *, timeout, bearer, on_update, on_permission):
         client = AgyStdioClient(
@@ -78,7 +79,6 @@ def connection_factory(
             env_overrides=env_overrides,
             mcp_server=mcp_server,
             mcp_tools=mcp_tools,
-            uncertain=uncertain_sessions,
             on_update=on_update,
             on_permission=on_permission,
         )

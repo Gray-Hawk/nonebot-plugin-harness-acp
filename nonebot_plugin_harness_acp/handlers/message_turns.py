@@ -78,6 +78,45 @@ from .message_ingress import (
 )
 from .message_perception import UNSPECIFIED_TRIGGER
 
+_PARTIAL_STREAM_INTERRUPTED_NOTICE = "连接意外中断，本轮未完成且未自动重发，请直接发下一句继续"
+
+
+async def _send_partial_stream_interrupted_notice(
+    *,
+    bot: Any,
+    target: Any,
+    adapter_name: str,
+    misc_cfg: Any,
+    delivery_generation: int,
+    is_private: bool,
+    user_id: str,
+    group_id: str | None,
+    mode: str,
+) -> None:
+    """本轮已流式发过部分内容后中途发生传输中断：补发一句显式中断提醒。
+
+    保留 ``transport_error_fallback_text`` 置空即静默的逃生口，并校验
+    ``delivery_generation`` 防跨 ``/clear`` 串代；发送失败（例如 NB 正在停机）仅记日志。
+    """
+    if not getattr(misc_cfg, "transport_error_fallback_text", ""):
+        return
+    if delivery_generation != _current_delivery_generation(adapter_name, is_private, user_id, group_id):
+        return
+    try:
+        await send_text_with_media(
+            bot=bot,
+            target=target,
+            text=_PARTIAL_STREAM_INTERRUPTED_NOTICE,
+            media_urls=[],
+            adapter_name=adapter_name,
+        )
+    except Exception:
+        logger.warning(
+            f"[ACP {mode}] 部分流式中断提醒发送失败 (group={group_id} is_private={is_private})",
+            exc_info=True,
+        )
+
+
 def _build_quote_context(
     adapter_name: str,
     is_private: bool,
@@ -1184,11 +1223,22 @@ async def _run_passive_turn(
     if result.is_transport_error:
         if getattr(result, "streamed_decisions", None):
             logger.warning(
-                f"[ACP passive] 传输失败兜底跳过:本轮已有 "
+                f"[ACP passive] 部分流式后传输中断:本轮已有 "
                 f"{len(result.streamed_decisions)} 份即时发送 "
                 f"(group={group_id} is_private={is_private})"
             )
             _settle(result, "failed", "stream_after_partial")
+            await _send_partial_stream_interrupted_notice(
+                bot=bot,
+                target=target,
+                adapter_name=adapter_name,
+                misc_cfg=misc_cfg,
+                delivery_generation=delivery_generation,
+                is_private=is_private,
+                user_id=user_id,
+                group_id=group_id,
+                mode="passive",
+            )
             return result
         if delivery_generation != _current_delivery_generation(adapter_name, is_private, user_id, group_id):
             return result
@@ -1627,10 +1677,22 @@ async def _run_reactive_turn(
     if result.is_transport_error:
         if getattr(result, "streamed_decisions", None):
             logger.warning(
-                f"[ACP reactive] 传输失败兜底跳过:本轮已有 "
+                f"[ACP reactive] 部分流式后传输中断:本轮已有 "
                 f"{len(result.streamed_decisions)} 份即时发送 (group={group_id})"
             )
             _settle(result, "failed", "stream_after_partial")
+            if is_direct:
+                await _send_partial_stream_interrupted_notice(
+                    bot=bot,
+                    target=target,
+                    adapter_name=adapter_name,
+                    misc_cfg=misc_cfg,
+                    delivery_generation=delivery_generation,
+                    is_private=False,
+                    user_id=user_id,
+                    group_id=group_id,
+                    mode="reactive",
+                )
             return result
         if delivery_generation != _current_delivery_generation(adapter_name, False, user_id, group_id):
             return result

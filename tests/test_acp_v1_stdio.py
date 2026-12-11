@@ -250,6 +250,22 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.methods().count('session/prompt'), 1)
         self.assertEqual(self.methods().count('session/cancel'), 1)
 
+    async def test_dead_process_reconnect_allows_new_message_resume_without_replay(self):
+        host = self.host('crash-first')
+        with self.assertRaises(ACPError):
+            await self.chat(host, content='旧消息')
+        first = host.candidate._client
+        sid = host.candidate._session_ids.get('local')
+        self.assertTrue(first.disconnected)
+        self.assertIn(sid, first._uncertain)
+        text, _images = await self.chat(host, content='新消息')
+        second = host.candidate._client
+        self.assertIsNot(first, second)
+        self.assertEqual(text, '重连后收到:新消息')
+        prompts = [f['params']['prompt'][0]['text'] for f in self.frames() if f.get('method') == 'session/prompt']
+        self.assertEqual(prompts, ['旧消息', '新消息'])
+        self.assertIn('session/resume', self.methods())
+
     async def test_form_is_not_advertised_and_is_rejected_without_opt_in(self):
         host = self.host('form-off')
         await self.chat(host, approval_callback=lambda _: self.fail('Unadvertised form must not notify'))

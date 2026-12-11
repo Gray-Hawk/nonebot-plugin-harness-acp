@@ -357,6 +357,15 @@ def handle_prompt(frame):
     if scenario == 'timeout':
         chunk(sid, text_unit('不会完成'))
         return
+    if scenario == 'crash-first':
+        marker = Path(trace).with_suffix('.crashed')
+        if not marker.exists():
+            marker.write_text('1', encoding='utf-8')
+            chunk(sid, text_unit('已受理开始干活'))
+            sys.exit(1)
+        chunk(sid, text_unit(f'重连后收到:{first_text}'))
+        reply(frame, {'stopReason': 'end_turn'})
+        return
     if scenario == 'stream':
         chunk(sid, '§\nA1\n§\n\n§\n')
         chunk(sid, 'A2\n§\n\n§\n')

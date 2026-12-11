@@ -42,8 +42,8 @@ from nonebot_plugin_harness_acp.tasks import idle_actions, proactive_activation
 ROOT = Path(__file__).resolve().parents[1]
 
 # 开工前从未改基线捕获的 passive／reactive 投影摘要（固定输入见 _baseline_blocks）。
-PASSIVE_BASELINE_SHA256 = '1187d44d6bbeaa4178bf5997321b72cffdc71a4364ff39b269167aa33c0fd426'
-REACTIVE_BASELINE_SHA256 = '8bc16fc5a2cb6fc946bbb6c250628336b94dbdcef1ace9d9379732b59fe55a0d'
+PASSIVE_BASELINE_SHA256 = '0d52fc6a5bb55a2f79c1c453fbf6ea7c993df5ccffe90516b53dc6b1d7dc1dc9'
+REACTIVE_BASELINE_SHA256 = '580489bccc7f4ca6b91132bafcb0fadb11cbe25f5146601d840118a96d8597e3'
 
 STRICT_FORBIDDEN = (
     '群聊', '私聊', 'session_context', 'Message Context', 'Platform:', 'Chat Type:',

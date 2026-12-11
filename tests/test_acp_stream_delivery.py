@@ -460,8 +460,128 @@ class MessageTurnsStreamDedupeTests(unittest.IsolatedAsyncioTestCase):
                 image_urls=[], is_private=True, now_ms=1_796_900_000_000,
                 current_buffered=row, current_rows=[row],
             )
-        # 流式段已发出，绝不再发兜底报错文本
+        # 部分流式已发出后传输中断：补发显式中断提醒，不再静默挂起，且绝不重复旧段
+        self.assertEqual(
+            sent_texts,
+            ["已受理开始干活", message_turns._PARTIAL_STREAM_INTERRUPTED_NOTICE],
+        )
+
+    async def test_passive_partial_stream_respects_empty_fallback_escape_hatch(self) -> None:
+        sent_texts: list[str] = []
+
+        async def fake_send(*, text, delivery=None, **kwargs):
+            if delivery is not None:
+                claim = self.ledger.claim_component_attempt(
+                    run_id=delivery.run_id, component_id=delivery.component_id, owner="test",
+                )
+                self.ledger.mark_component_sent(
+                    run_id=delivery.run_id, component_id=delivery.component_id,
+                    msg_ids=["msg-0"], token=claim.token,
+                )
+            sent_texts.append(text)
+            return SendResult(ok=True, msg_ids=["msg-0"])
+
+        async def fake_chat(**kwargs):
+            cb = kwargs["stream_callback"]
+            run_id = "acp-delivery-stream-partial-silent"
+            self.ledger.register_intent(
+                delivery_id=run_id, idempotency_key="idem-2b",
+                scope_key="qqtpc:private:1000000111", session_key=kwargs["session_key"],
+                delivery_generation=kwargs["delivery_generation"], source_event_id=None,
+                transport="standard",
+            )
+            d0 = {"body": "已受理开始干活", "should_reply": True, "reply_to": ""}
+            cb.prepare(d0, run_id)
+            await cb(d0, run_id)
+            return ChatResult(
+                raw_text="",
+                is_transport_error=True,
+                parse_failed=True,
+                streamed_decisions=[d0],
+                run_id=run_id,
+            )
+
+        bot = SimpleNamespace(self_id="1000000101")
+        row = BufferedMessage(
+            ts=1_796_900_000_000, adapter="milky", group_id=None,
+            user_id="1000000111", nickname="FixtureUser", content="干活吧",
+            origin=MessageOrigin.human(), image_urls=[], is_bot=False, id=102,
+        )
+        fake_misc = SimpleNamespace(group_profile_enabled=False, transport_error_fallback_text="")
+        with patch.object(message_turns, "load_misc_config", return_value=fake_misc), \
+             patch.object(message_turns, "send_text_with_media", side_effect=fake_send), \
+             patch.object(message_turns.acp_client, "chat", side_effect=fake_chat):
+            await message_turns._run_passive_turn(
+                bot=bot, target=object(), adapter_name="milky",
+                user_id="1000000111", group_id=None, text="干活吧",
+                image_urls=[], is_private=True, now_ms=1_796_900_000_000,
+                current_buffered=row, current_rows=[row],
+            )
         self.assertEqual(sent_texts, ["已受理开始干活"])
+
+    async def test_reactive_partial_stream_notifies_only_when_direct(self) -> None:
+        for is_direct, expected_len in ((True, 2), (False, 1)):
+            with self.subTest(is_direct=is_direct):
+                sent_texts: list[str] = []
+                group_id = "1000000129" if is_direct else "1000000130"
+                self.active.trigger("milky", group_id, "1000000111", now_ms=1_796_900_000_000)
+
+                async def fake_send(*, text, delivery=None, **kwargs):
+                    if delivery is not None:
+                        claim = self.ledger.claim_component_attempt(
+                            run_id=delivery.run_id, component_id=delivery.component_id, owner="test",
+                        )
+                        self.ledger.mark_component_sent(
+                            run_id=delivery.run_id, component_id=delivery.component_id,
+                            msg_ids=[f"g-{len(sent_texts)}"], token=claim.token,
+                        )
+                    sent_texts.append(text)
+                    return SendResult(ok=True, msg_ids=[f"g-{len(sent_texts) - 1}"])
+
+                async def fake_chat(**kwargs):
+                    cb = kwargs["stream_callback"]
+                    run_id = f"acp-delivery-reactive-partial-{group_id}"
+                    self.ledger.register_intent(
+                        delivery_id=run_id, idempotency_key=f"idem-r-{group_id}",
+                        scope_key=f"qqtpc:group:{group_id}", session_key=kwargs["session_key"],
+                        delivery_generation=kwargs["delivery_generation"], source_event_id=None,
+                        transport="standard",
+                    )
+                    d0 = {"body": "我先去查", "should_reply": True, "reply_to": ""}
+                    cb.prepare(d0, run_id)
+                    await cb(d0, run_id)
+                    return ChatResult(
+                        raw_text="",
+                        is_transport_error=True,
+                        parse_failed=True,
+                        streamed_decisions=[d0],
+                        run_id=run_id,
+                    )
+
+                bot = SimpleNamespace(self_id="1000000101")
+                row = BufferedMessage(
+                    ts=1_796_900_000_000, adapter="milky", group_id=group_id,
+                    user_id="1000000111", nickname="FixtureUser", content="帮查下",
+                    origin=MessageOrigin.human(), image_urls=[], is_bot=False, id=109,
+                )
+                fake_misc = SimpleNamespace(
+                    group_profile_enabled=False,
+                    transport_error_fallback_text="服务出错啦兜底文本",
+                )
+                with patch.object(message_turns, "load_misc_config", return_value=fake_misc), \
+                     patch.object(message_turns, "send_text_with_media", side_effect=fake_send), \
+                     patch.object(message_turns.acp_client, "chat", side_effect=fake_chat), \
+                     patch.object(message_turns, "build_group_profile_block", return_value=None):
+                    await message_turns._run_reactive_turn(
+                        bot=bot, target=object(), adapter_name="milky",
+                        group_id=group_id, user_id="1000000111",
+                        text="帮查下", image_urls=[],
+                        is_direct=is_direct, now_ms=1_796_900_000_000,
+                        current_buffered=row, current_rows=[row],
+                    )
+                self.assertEqual(len(sent_texts), expected_len)
+                if is_direct:
+                    self.assertEqual(sent_texts[1], message_turns._PARTIAL_STREAM_INTERRUPTED_NOTICE)
 
     async def test_reactive_skips_streamed_resend_and_closes_window_at_turn_end(self) -> None:
         sent_texts: list[str] = []
