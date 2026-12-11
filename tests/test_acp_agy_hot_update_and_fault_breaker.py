@@ -603,5 +603,78 @@ class TestFaultBreakerAndMasterAlerts(unittest.IsolatedAsyncioTestCase):
             ledger.close()
 
 
+class TestAgyMultiStepTextBreak(unittest.TestCase):
+    """回归：AGY 同轮多步（工具／后台唤醒思考／steer）之间补边界换行，防止粘坏行首 §。"""
+
+    def _make_client_with_turn(self):
+        from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio.client import (
+            AgySession,
+            AgyStdioClient,
+            AgyTurn,
+        )
+        from nonebot_plugin_harness_acp.core.reply_sections import SectionStreamSplitter
+
+        emitted: list[str] = []
+        splitter = SectionStreamSplitter(lambda u: emitted.append(u["body"]))
+
+        def on_update(_sid: str, update: dict) -> None:
+            if update.get("sessionUpdate") in ("agent_message_chunk", "agent_message"):
+                content = update.get("content") or {}
+                if content.get("type") == "text" and isinstance(content.get("text"), str):
+                    splitter.feed(content["text"])
+
+        client = AgyStdioClient(cli_path="/bin/true", workspace="/tmp", on_update=on_update)
+        sid = "sid-1"
+        client.sessions[sid] = AgySession()
+        client._sid_of_live[sid] = sid
+        client._live[sid] = sid
+        turn = AgyTurn(sid=sid, live=sid, seq=1)
+        client._streaming_turn[sid] = turn
+        client._latest_turn[sid] = turn
+        return client, sid, turn, splitter, emitted
+
+    def _emit(self, client, sid: str, update: dict) -> None:
+        client._on_notification({
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": update},
+        })
+
+    def test_step_switch_inserts_newline_so_next_envelope_is_not_swallowed(self) -> None:
+        from nonebot_plugin_harness_acp.core.reply_sections import split_text_units
+
+        client, sid, turn, splitter, emitted = self._make_client_with_turn()
+        # Step 1：先发一条合法受理信封，再跟一句无尾换行的游离过渡话
+        self._emit(client, sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "§\n已受理\n§\n"}})
+        self._emit(client, sid, {"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "run_command"})
+        self._emit(client, sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "（等待后台完成）"}})
+        # Step 2：后台唤醒后进入新思考与工具，随后输出独立行 § 的最终报告
+        self._emit(client, sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "检查完成"}})
+        self._emit(client, sid, {"sessionUpdate": "tool_call", "toolCallId": "t2", "name": "read_file"})
+        self._emit(client, sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "§\n最终验收报告\n§\n"}})
+
+        splitter.finalize()
+        self.assertEqual(emitted, ["已受理", "最终验收报告"])
+        self.assertEqual(split_text_units("".join(turn.text)), ["已受理", "最终验收报告"])
+
+    def test_consecutive_envelopes_without_trailing_newline_across_tool_do_not_glue(self) -> None:
+        from nonebot_plugin_harness_acp.core.reply_sections import split_text_units
+
+        client, sid, turn, splitter, emitted = self._make_client_with_turn()
+        self._emit(client, sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "§\n第一条\n§"}})
+        self._emit(client, sid, {"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "read_file"})
+        self._emit(client, sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "§\n第二条\n§"}})
+        splitter.finalize()
+        self.assertEqual(emitted, ["第一条", "第二条"])
+        self.assertEqual(split_text_units("".join(turn.text)), ["第一条", "第二条"])
+
+    def test_intra_step_fragments_never_insert_spurious_newlines(self) -> None:
+        client, sid, turn, splitter, emitted = self._make_client_with_turn()
+        for frag in ("§\n你", "好", "，世界\n§"):
+            self._emit(client, sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": frag}})
+        splitter.finalize()
+        self.assertEqual("".join(turn.text), "§\n你好，世界\n§")
+        self.assertEqual(emitted, ["你好，世界"])
+
+
 if __name__ == "__main__":
     unittest.main()

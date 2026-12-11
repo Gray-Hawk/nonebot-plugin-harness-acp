@@ -748,6 +748,32 @@ async def send_text_with_media(
         return _reject_local_primary(delivery, "unsupported sticker adapter")
     if not platform_compat.native_route_matches(bot, adapter_name):
         return _reject_local_primary(delivery, "outbound transport mismatch")
+
+    # 群聊出站外审预留接线点:位于本地校验之后、真实平台发送与台账认领之前。
+    # 未注册任何外审回调时 has_outbound_reviewers() 为 False，不产生额外 await、
+    # 不改变任何既有发送语义。第一版主插件不注册实现，只留标准空钩子。
+    if not target.private:
+        from .. import bridge_api
+
+        if bridge_api.has_outbound_reviewers():
+            review_ctx = bridge_api.OutboundReviewContext(
+                adapter=adapter_name or "",
+                group_id=str(getattr(target, "id", "") or ""),
+                text=text,
+                media_count=len(media_urls),
+                is_sticker=sticker_id is not None,
+                source="outbound",
+            )
+            decision = await bridge_api.run_outbound_review(review_ctx)
+            if not decision.allow:
+                logger.info(
+                    f"[OUTBOUND] 群聊出站被外审拦截 adapter={adapter_name} "
+                    f"group={review_ctx.group_id} reason={decision.reason or '-'}"
+                )
+                return _reject_local_primary(
+                    delivery, f"outbound review blocked: {decision.reason}"
+                )
+
     if sticker_id is not None:
         try:
             library = sticker_library or default_sticker_library()

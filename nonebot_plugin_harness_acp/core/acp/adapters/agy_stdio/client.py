@@ -142,6 +142,9 @@ class AgyTurn:
     stop_reason: str = ""
     # 旧 1.5.9 语义的 ``user_message_chunk`` 边界是否真的观察到；1.5.27 起缺席。
     boundary_seen: bool = False
+    # 上一段正文之后经历了步骤切换（tool_call／agent_thought_chunk／steer）：
+    # 下一段新正文若与上一段尾部之间缺换行，自动补 \n 避免把行首 § 粘坏。
+    needs_text_break: bool = False
 
 
 @dataclass(frozen=True)
@@ -682,6 +685,24 @@ class AgyStdioClient:
 
     # --- 通知 -------------------------------------------------------------
 
+    def _mark_text_break(self, live_sid: str) -> None:
+        turn = self._streaming_turn.get(live_sid)
+        if turn is not None and turn.collect_text and turn.text:
+            turn.needs_text_break = True
+
+    def _append_turn_text(
+        self, sid: str, turn: AgyTurn, update: dict, content: dict, text: str
+    ) -> None:
+        if not text:
+            return
+        if turn.needs_text_break:
+            turn.needs_text_break = False
+            if turn.text and not turn.text[-1].endswith("\n") and not text.startswith("\n"):
+                turn.text.append("\n")
+                update = {**update, "content": {**content, "text": "\n" + text}}
+        turn.text.append(text)
+        report_update(self._on_update, sid, update)
+
     def _on_notification(self, message: dict) -> None:
         if message.get("method") != "session/update":
             return
@@ -724,16 +745,14 @@ class AgyStdioClient:
             turn = self._streaming_turn.get(live_sid)
             if turn is None or not turn.collect_text:
                 return
-            turn.text.append(text)
-            report_update(self._on_update, sid, update)
+            self._append_turn_text(sid, turn, update, content, text)
             return
         if kind == "agent_message":
             content = update.get("content")
             if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
                 turn = self._streaming_turn.get(live_sid)
                 if turn is not None and turn.collect_text:
-                    turn.text.append(content["text"])
-                    report_update(self._on_update, sid, update)
+                    self._append_turn_text(sid, turn, update, content, content["text"])
             return
         if kind in ("available_commands_update", "config_option_update", "state_update"):
             session.apply_update(update)
@@ -744,6 +763,9 @@ class AgyStdioClient:
             self._observe_usage(sid, live_sid, session, update)
         elif kind == "tool_call" or kind == "tool_call_update":
             session.patch_tool_preview(update)
+            self._mark_text_break(live_sid)
+        elif kind == "agent_thought_chunk":
+            self._mark_text_break(live_sid)
         # 其余（thought/plan/usage/session_info）只刷新活动，不进入正文。
         if kind != "agent_thought_chunk":
             report_update(self._on_update, sid, update)
@@ -1768,6 +1790,7 @@ class AgyStdioClient:
             latest.superseded = False
             logger.warning("[ACP agy] steer 提交失败，回退到既有排队路径")
             return False
+        self._mark_text_break(latest.live)
         logger.info(f"[ACP agy] steer 已接管在跑轮 sid={sid} len={len(str(content))}")
         return True
 
