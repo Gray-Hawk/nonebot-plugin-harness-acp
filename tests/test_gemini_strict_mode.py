@@ -42,8 +42,8 @@ from nonebot_plugin_harness_acp.tasks import idle_actions, proactive_activation
 ROOT = Path(__file__).resolve().parents[1]
 
 # 开工前从未改基线捕获的 passive／reactive 投影摘要（固定输入见 _baseline_blocks）。
-PASSIVE_BASELINE_SHA256 = '576a6228a7423146c0a0d3e2732d3323345334d98d76f16157f89391865e87bc'
-REACTIVE_BASELINE_SHA256 = '6d9df08bf2e7e79b3f6bbee792013c77061ca801e6dfb0254b61d5c6acfc5780'
+PASSIVE_BASELINE_SHA256 = '1187d44d6bbeaa4178bf5997321b72cffdc71a4364ff39b269167aa33c0fd426'
+REACTIVE_BASELINE_SHA256 = '8bc16fc5a2cb6fc946bbb6c250628336b94dbdcef1ace9d9379732b59fe55a0d'
 
 STRICT_FORBIDDEN = (
     '群聊', '私聊', 'session_context', 'Message Context', 'Platform:', 'Chat Type:',
@@ -262,6 +262,10 @@ class StrictPromptTests(SnapshotTestCase):
         reactive_text = '\n\n'.join(block['text'] for block in reactive)
         self.assertIn('Message Context:', passive_text)
         self.assertIn('<session_context>', passive_text)
+        self.assertIn('禁止 Markdown', passive_text)
+        self.assertIn('禁止 Markdown', reactive_text)
+        strict_blocks, _ = self._blocks(strict=True)
+        self.assertIn('禁止 Markdown', '\n\n'.join(block['text'] for block in strict_blocks))
         self.assertEqual(hashlib.sha256(passive_text.encode('utf-8')).hexdigest(),
                          PASSIVE_BASELINE_SHA256)
         self.assertEqual(hashlib.sha256(reactive_text.encode('utf-8')).hexdigest(),
