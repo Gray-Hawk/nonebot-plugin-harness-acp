@@ -63,6 +63,7 @@ class PublicConfigTests(unittest.TestCase):
             with self.subTest(name=name):
                 actual = ROOT / name.replace('.yaml', '.example.yaml')
                 self.assertEqual(actual.read_bytes(), template.encode('utf-8'))
+                self.assertIsInstance(yaml.safe_load(template), dict)
         doc = yaml.safe_load((ROOT / 'user_lists.example.yaml').read_text(encoding='utf-8'))
         self.assertEqual(doc['admin_users'], [])
         self.assertNotIn('master_users', doc)
