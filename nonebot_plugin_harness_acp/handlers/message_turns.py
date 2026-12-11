@@ -314,6 +314,8 @@ def _schedule_memory_ingest(
             key = f'nb-transcript:{session_key}'
             if store is None or key in _memory_flushing:
                 return
+            auto_compacted = bool(getattr(result, 'auto_compacted', False))
+            threshold = 1 if auto_compacted else _MEMORY_BATCH_THRESHOLD
             after_id = _resolve_memory_after_id(service, key, scope)
             pending_count = store.count_scope_rows_after(
                 adapter_name,
@@ -321,7 +323,7 @@ def _schedule_memory_ingest(
                 owner_user_id=user_id if is_private else None,
                 after_id=after_id,
             )
-            if pending_count < _MEMORY_BATCH_THRESHOLD:
+            if pending_count < threshold:
                 return
             spawn_bg_task(
                 flush_scope_memory(
@@ -330,7 +332,7 @@ def _schedule_memory_ingest(
                     is_private=is_private,
                     user_id=user_id,
                     group_id=group_id,
-                    min_messages=_MEMORY_BATCH_THRESHOLD,
+                    min_messages=threshold,
                     current_guard=current,
                 ),
                 name='acp-memory-ingest',

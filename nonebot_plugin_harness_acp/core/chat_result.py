@@ -34,6 +34,8 @@ class ChatResult:
 
     # Process-local ACP execution identity; never a human message ID or persisted outbox field.
     acp_memory_sources: tuple = field(default=(), repr=False, compare=False)
+    auto_compacted: bool = False
+    """对端在普通轮次中自动触发了上下文压缩（例如 usage_update 出现大幅回落）。"""
 
     is_interrupted: bool = False
     """ACP 回合被取消或中断。

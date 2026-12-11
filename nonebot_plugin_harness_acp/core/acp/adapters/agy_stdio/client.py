@@ -60,6 +60,12 @@ CAP_MODEL_SELECT = "model_select"
 CAP_NATIVE_COMPACT = "native_compact"
 CAP_SYSTEM_PROMPT_APPEND = "system_prompt_append"
 
+# 上下文自动压缩的 usage_update 骤降判定阈值（仅作用于有效正整数 used，忽略初始化 0 帧）：
+# 正常工具输出／媒体淘汰回落幅度很小，真实压缩会出现超过一半且数万 token 级断崖下降。
+_AUTO_COMPACT_MIN_PEAK = 30_000
+_AUTO_COMPACT_MIN_DROP = 20_000
+_AUTO_COMPACT_DROP_RATIO = 0.5
+
 
 def system_prompt_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -83,6 +89,8 @@ class AgySession(Session):
 
     models: list[dict] = field(default_factory=list)
     usage: dict | None = None
+    peak_used: int = 0
+    auto_compacted: bool = False
 
     def apply_setup(self, result: dict) -> None:
         # 对端可能**先**发 ``available_commands_update``、**后**才返回 setup 结果
@@ -321,8 +329,8 @@ class AgyStdioClient:
                 "凭据；不按裸前缀放行第三方 MCP 工具。"
             ),
             "compaction_floor": (
-                "AGY 不发送 ACP compaction_update；只有用户显式执行、对端当次广告的控制命令轮"
-                "返回 end_turn 时，宿主才把压缩下界推进到压缩前水位。对端后台自动压缩不猜下界。"
+                "AGY 不发送 ACP compaction_update；手动／闲置控制命令轮以 end_turn 收尾，"
+                "或普通轮次中 usage_update 出现大幅断崖回落时，宿主推进压缩下界并触发记忆收集。"
             ),
         }
 
@@ -633,6 +641,7 @@ class AgyStdioClient:
             session.apply_update(update)
         elif kind == "usage_update":
             session.usage = update
+            self._observe_usage(sid, live_sid, session, update)
         elif kind == "tool_call" or kind == "tool_call_update":
             if kind == "tool_call":
                 turn = self._streaming_turn.get(live_sid)
@@ -948,9 +957,39 @@ class AgyStdioClient:
         if digest:
             self._hashes[sid] = str(digest)
 
+    def _observe_usage(self, sid: str, live_sid: str, session: AgySession, update: dict) -> None:
+        """从 usage_update 的断崖回落感知对端内部自动压缩；忽略初始化 0 帧与微小回落。"""
+        used = update.get("used")
+        if not isinstance(used, int) or isinstance(used, bool) or used <= 0:
+            return
+        peak = session.peak_used
+        if (
+            peak >= _AUTO_COMPACT_MIN_PEAK
+            and used <= peak * _AUTO_COMPACT_DROP_RATIO
+            and (peak - used) >= _AUTO_COMPACT_MIN_DROP
+        ):
+            session.peak_used = used
+            turn = self._streaming_turn.get(live_sid) or self._latest_turn.get(sid)
+            if turn is None or not turn.control:
+                session.auto_compacted = True
+                logger.info(
+                    f"[ACP agy] 检测到对端上下文自动压缩 sid={sid} usage={peak}->{used}"
+                )
+            return
+        if used > peak:
+            session.peak_used = used
+
     def control_turn(self, sid: str) -> bool:
         """最近一次完成的 prompt 轮是否为对端广告的控制命令轮。"""
         return bool(self._control_turns.get(sid, False))
+
+    def consume_auto_compacted(self, sid: str) -> bool:
+        """消费本会话最近观测到的自动压缩标记；读一次即清零。"""
+        session = self.sessions.get(sid)
+        if session is None or not session.auto_compacted:
+            return False
+        session.auto_compacted = False
+        return True
 
     def turn_text(self, sid: str) -> str:
         """当前在跑轮已经收到的正文（供宿主在工具回执时拍前缀快照）。"""

@@ -462,3 +462,84 @@ class MemoryBatchAndGateTests(unittest.IsolatedAsyncioTestCase):
                 "nb-transcript:g2", logical_scope="qqtpc:private:10001", last_row_id=505,
             )
             self.assertEqual(svc.get_scope_cursor_row_id("qqtpc:private:10001"), 505)
+
+    async def test_agy_usage_drop_auto_compaction_perception_and_immediate_flush(self) -> None:
+        from nonebot_plugin_harness_acp.core.acp.adapters.agy_stdio.client import (
+            AgySession,
+            AgyStdioClient,
+            AgyTurn,
+        )
+
+        client = AgyStdioClient(workspace="/tmp")
+        sid = "sid-auto-compact"
+        session = AgySession(state="idle")
+        client.sessions[sid] = session
+        client._live[sid] = sid
+        client._sid_of_live[sid] = sid
+
+        def send_usage(used):
+            client._on_notification({
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": used, "size": 1048576}},
+            })
+
+        # 1. 初始化 0 帧与小会话波动均不误报。
+        send_usage(0)
+        send_usage(12_000)
+        send_usage(4_000)
+        self.assertFalse(client.consume_auto_compacted(sid))
+
+        # 2. 上涨到 510k 后，正常 6% 工具输出淘汰不误报。
+        send_usage(510_000)
+        send_usage(480_000)
+        self.assertFalse(client.consume_auto_compacted(sid))
+
+        # 3. 真实上下文压缩断崖回落（510k -> 44k）：立即感知、消费即清零、peak_used 重置。
+        send_usage(44_000)
+        self.assertEqual(session.peak_used, 44_000)
+        self.assertTrue(client.consume_auto_compacted(sid))
+        self.assertFalse(client.consume_auto_compacted(sid))
+
+        # 4. 手动／闲置控制轮（/compact）里的同幅度回落只重置峰值，不重复置位 auto_compacted。
+        send_usage(400_000)
+        ctrl_turn = AgyTurn(sid=sid, live=sid, seq=1, control=True)
+        client._streaming_turn[sid] = ctrl_turn
+        send_usage(38_000)
+        self.assertEqual(session.peak_used, 38_000)
+        self.assertFalse(client.consume_auto_compacted(sid))
+
+        # 5. _schedule_memory_ingest 收到 auto_compacted=True 时跳过 300 条门槛，仅 3 条也立即派发抽取。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            messages = MessageStore(root / "messages.sqlite")
+            self.addCleanup(messages.close)
+            mem_store = MemoryStore(root / "facts.sqlite")
+            self.addCleanup(mem_store.close)
+            ledger = DeliveryLedger(root / "delivery.sqlite")
+            self.addCleanup(ledger.close)
+            ledger.register_intent(
+                delivery_id="d-auto", idempotency_key="k-auto", scope_key="qqtpc:private:10001",
+                session_key="nb-auto", delivery_generation=0, source_event_id=None, transport="standard",
+            )
+            ledger.publish_delivery(
+                delivery_id="d-auto", plan=None, components=(), session_id=sid,
+                prompt_id=None, admission_id=None, execution_generation=None,
+            )
+            for idx in range(3):
+                last_mid = messages.append(_make_msg(f"压缩前短对话 {idx}", ts=1000 + idx))
+            service = _StubMemoryService(mem_store)
+            pending: list = []
+            mcp_stub = SimpleNamespace(delivery_ledger=ledger, message_store=messages)
+            result = SimpleNamespace(run_id="d-auto", acp_memory_sources=(), auto_compacted=True)
+            with patch.object(turns, "plugin_config", SimpleNamespace(agent_memory_enabled=True)), \
+                 patch.object(turns, "_memory_service", return_value=service), \
+                 patch.object(turns, "_mcp", mcp_stub), \
+                 patch.object(turns, "spawn_bg_task", side_effect=lambda coro, **_: pending.append(coro)):
+                turns._schedule_memory_ingest(
+                    result=result, natural=True, scope="qqtpc:private:10001",
+                    adapter_name="milky", is_private=True, user_id="10001", group_id=None,
+                )
+                self.assertEqual(len(pending), 1)
+                await pending.pop()
+            self.assertEqual(len(service.ingest_calls), 1)
+            self.assertEqual(mem_store.get_cursor("nb-transcript:nb-auto").last_row_id, last_mid)

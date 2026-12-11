@@ -479,15 +479,25 @@ class ProductionHost:
                             compaction_rows(sid, cid, text) for cid, text in done
                         )
                 else:
-                    # AGY 不发 compaction_update：用户显式执行、对端当次广告的控制命令轮
-                    # 以 end_turn 收尾时，压缩由 NB 亲自触发并已确认，下界推进到压缩前
-                    # 水位；对端后台自动压缩仍然一个字都不猜。
+                    # 无标准 compaction_update 的适配器：
+                    # 1) 用户显式执行控制命令轮（/compact）返回 end_turn 时推进压缩下界；
+                    # 2) 普通轮次中观测到 usage_update 断崖回落（对端自动压缩）时同步推进下界
+                    #    并向 handler 传递 auto_compacted，以立即触发压缩后记忆收集。
                     control_fn = getattr(current_wire, 'control_turn', None)
-                    if (native_command and callable(control_fn) and control_fn(sid)
-                            and session_manager.advance_context_floor_to_watermark(
+                    auto_fn = getattr(current_wire, 'consume_auto_compacted', None)
+                    if native_command and callable(control_fn) and control_fn(sid):
+                        if callable(auto_fn):
+                            auto_fn(sid)
+                        if session_manager.advance_context_floor_to_watermark(
                                 scope['adapter'], scope['is_private'], scope['user_id'],
-                                scope['group_id'], session_key=session_key)):
-                        logger.info('[ACP] 手动压缩已由对端确认，压缩下界推进到压缩前水位')
+                                scope['group_id'], session_key=session_key):
+                            logger.info('[ACP] 手动压缩已由对端确认，压缩下界推进到压缩前水位')
+                    elif not native_command and callable(auto_fn) and auto_fn(sid):
+                        result.auto_compacted = True
+                        if session_manager.advance_context_floor_to_watermark(
+                                scope['adapter'], scope['is_private'], scope['user_id'],
+                                scope['group_id'], session_key=session_key):
+                            logger.info('[ACP] 检测到对端上下文自动压缩，压缩下界已推进到压缩前水位')
             return result
         except CandidateRefusal as exc:
             return refusal(str(exc), str(exc) if explicit_content else '')
