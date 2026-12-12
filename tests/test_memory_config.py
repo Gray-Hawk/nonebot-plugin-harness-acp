@@ -55,7 +55,7 @@ class ConfigFieldTests(unittest.TestCase):
         self.assertEqual(cfg.agent_memory_data_dir, "")
         self.assertEqual(cfg.agent_memory_embedding_model, DEFAULT_MODEL_NAME)
         self.assertEqual(cfg.agent_memory_embedding_cache_dir, "")
-        self.assertEqual(cfg.agent_memory_extract_model, "")
+        self.assertEqual(cfg.agent_aux_model, "")
 
     def test_data_dir_alone_never_enables_memory(self) -> None:
         """路径只是定位设置：配了目录但开关关闭，记忆仍不启动。"""
@@ -74,7 +74,7 @@ class ConfigFieldTests(unittest.TestCase):
             agent_memory_data_dir="/tmp/explicit",
             agent_memory_embedding_model="BAAI/bge-m3",
             agent_memory_embedding_cache_dir="/tmp/explicit-cache",
-            agent_memory_extract_model="internal-extract-1",
+            agent_aux_model="internal-extract-1",
         )
         service_cfg = config_from_plugin_config(stub)
         self.assertTrue(service_cfg.enabled)
@@ -90,7 +90,7 @@ class ConfigFieldTests(unittest.TestCase):
             agent_memory_data_dir="",
             agent_memory_embedding_model="",
             agent_memory_embedding_cache_dir="   ",
-            agent_memory_extract_model="",
+            agent_aux_model="",
         )
         service_cfg = config_from_plugin_config(stub)
         self.assertIsNone(service_cfg.data_dir)

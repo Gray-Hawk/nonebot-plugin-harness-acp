@@ -21,7 +21,7 @@ from ..session import ACP_MCP_TOKEN_PREFIX, session_manager
 from .content import prompt_blocks
 from .contract import HarnessClient, PromptNotSubmitted
 from .rpc import ACPDisconnected, ACPError, ACPRequestError, ACPTimeout
-from .session import require_absolute
+from .session import ModelSelectionError, apply_session_model, require_absolute
 from .v2 import V2Client, _PromptFingerprints
 
 # 末尾无尾换行但已配平闭合的 § 信封空闲自动刷尾秒数（全适配器统一默认）。
@@ -105,6 +105,7 @@ class _Turn:
     _idle_flush_handle: asyncio.TimerHandle | None = None
     _stream_v2_msg_id: str | None = None
     _stream_v2_lengths: dict[str, int] = field(default_factory=dict)
+    _v2_text_break: bool = False
 
     def cancel_idle_flush(self) -> None:
         handle = self._idle_flush_handle
@@ -232,7 +233,11 @@ class _Turn:
         if self.done.is_set() and kind not in ('agent_message', 'agent_message_chunk'):
             return
         foreground = self.foreground
+        if kind in ('tool_call', 'tool_call_update', 'agent_thought_chunk') and foreground.messages:
+            self._v2_text_break = True
         if kind in ('user_message', 'user_message_chunk'):
+            if foreground.messages:
+                self._v2_text_break = True
             message_id = event['messageId']
             foreground.user_ids.add(message_id)
             if self.receipt_id is None:
@@ -293,8 +298,20 @@ class _Turn:
             content = event.get('content')
             blocks = target.messages.setdefault(message_id, [])
             if kind == 'agent_message_chunk' and isinstance(content, dict):
+                if self._v2_text_break:
+                    self._v2_text_break = False
+                    incoming = content.get('text') if content.get('type') == 'text' else None
+                    if isinstance(incoming, str) and incoming and not incoming.startswith(('\n', '\r')):
+                        last_text = next(
+                            (b['text'] for b in reversed(blocks)
+                             if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str) and b['text']),
+                            '',
+                        )
+                        if last_text and not last_text.endswith(('\n', '\r')):
+                            blocks.append({'type': 'text', 'text': '\n'})
                 blocks.append(content)
             elif kind == 'agent_message' and 'content' in event:
+                self._v2_text_break = False
                 target.messages[message_id] = content if isinstance(content, list) else []
             if target is not foreground:
                 return  # A patch to a completed interval is not live activity.
@@ -418,10 +435,12 @@ def _content_blocks(content) -> list[dict]:
 class Candidate:
     """Live adapter state only; never persisted as a second session/task store."""
 
-    def __init__(self, url: str, cwd: str, timeout: float, bearer: str, *, connect=None, standard_connect=None) -> None:
+    def __init__(self, url: str, cwd: str, timeout: float, bearer: str, *, connect=None, standard_connect=None,
+                 model: str = '') -> None:
         if connect is None:
             require_absolute(cwd)
         self.url, self.cwd, self.timeout, self._bearer = url, cwd, timeout, bearer
+        self._model = (model or '').strip()
         self._connect_lock = asyncio.Lock()
         self._connect = connect
         self._standard_connect = standard_connect
@@ -941,6 +960,15 @@ class Candidate:
                         if not await self._discard_new_session(client, sid):
                             lifetime.new_unconfirmed = True
                         raise CandidateInterrupted('ACP session retired by Clear')
+                    if self._model:
+                        try:
+                            await apply_session_model(client, sid, self._model)
+                        except ModelSelectionError as exc:
+                            await self._discard_new_session(client, sid)
+                            raise CandidateRefusal(str(exc)) from None
+                        except BaseException:
+                            await self._discard_new_session(client, sid)
+                            raise
                     self._session_ids[session_key] = sid
                     self._remember_acp_session(session_key, client)
                     # 空白新会话：旧水位／下界必须明确归零，下一轮才会重新补全上下文，
@@ -966,6 +994,11 @@ class Candidate:
                         session_manager.reset_context_bounds_for_key(
                             session_key, preserve_clear_cutoff=False)
                         sid = resumed
+                    if self._model:
+                        try:
+                            await apply_session_model(client, sid, self._model)
+                        except ModelSelectionError as exc:
+                            raise CandidateRefusal(str(exc)) from None
                     self._session_ids[session_key] = sid
                     self._remember_acp_session(session_key, client)
                 if credential is not None and not lifetime.retired:

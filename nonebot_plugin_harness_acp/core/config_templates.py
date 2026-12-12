@@ -202,7 +202,7 @@ ENV_SPEC: list[tuple[str, Any, str, list[str]]] = [
         "AGENT_ACP_ARGV", [], "list",
         [
             "ACP 子进程启动命令（standard_stdio／agy_stdio 使用）：JSON 字符串数组，首项为可执行文件绝对路径，直接执行不经 shell。",
-            "agy_stdio 形如 [\"/path/to/agy\", \"acp\", \"--process-per-session\"]。未显式传沙箱参数时跟随 AGY settings；可用 \"--sandbox\" 或 \"--sandbox=false\" 覆盖。\"--dangerously-skip-permissions\" 免审批（高风险）。重启生效。",
+            "agy_stdio 形如 [\"/path/to/agy\", \"acp\", \"--process-per-session\", \"--agent\", \"custom\"]。未显式传沙箱参数时跟随 AGY settings；可用 \"--sandbox\" 或 \"--sandbox=false\" 覆盖。\"--dangerously-skip-permissions\" 免审批（高风险）。重启生效。",
         ],
     ),
     (
@@ -214,13 +214,7 @@ ENV_SPEC: list[tuple[str, Any, str, list[str]]] = [
     (
         "AGENT_ACP_MODEL", "", "str",
         [
-            "agy_stdio 的模型 id：经已实测的 session/set_model 选择，必须是对端 session/new 广告过的模型；留空用对端默认。不写死模型名，重启生效。",
-        ],
-    ),
-    (
-        "AGENT_ACP_AGENT", "", "str",
-        [
-            "agy_stdio 的人设名：作为 agy 命令行 `--agent <name>` 传入；留空用官方默认 agent。重启生效。",
+            "ACP 主会话模型标识（适用全部 ACP 后端）：留空跟随对端默认；单一列表填模型名，折叠分组填 提供商/模型。重启生效。",
         ],
     ),
     (
@@ -316,13 +310,7 @@ ENV_SPEC: list[tuple[str, Any, str, list[str]]] = [
     (
         "AGENT_AUX_MODEL", "", "str",
         [
-            "内部辅助轻量模型标识，统一供长期记忆后台抽取与 L2 智能审批等可选功能共用；留空按默认配置执行。重启生效。",
-        ],
-    ),
-    (
-        "AGENT_MEMORY_EXTRACT_MODEL", "", "str",
-        [
-            "历史兼容别名（优先读取 AGENT_AUX_MODEL）；新配置请直接填写 AGENT_AUX_MODEL。重启生效。",
+            "内部辅助轻量模型标识，统一供长期记忆后台抽取与 L2 智能审批等可选功能共用；留空跟随对端默认，单一列表填模型名，折叠分组填 提供商/模型。重启生效。",
         ],
     ),
     (

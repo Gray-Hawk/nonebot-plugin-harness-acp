@@ -37,9 +37,7 @@ class Config(BaseModel):
     agent_acp_env: dict[str, SecretStr] = Field(default_factory=dict, alias="agent_acp_env")
     agent_acp_elicitation_form: bool = Field(False, alias="agent_acp_elicitation_form")
     agent_acp_model: str = Field("", alias="agent_acp_model")
-    """AGY 适配器：模型 id（空串 = 对端默认模型；不写死模型名）。"""
-    agent_acp_agent: str = Field("", alias="agent_acp_agent")
-    """AGY 适配器：`agy` 的 `--agent` 名（空串 = 官方默认 agent）。"""
+    """ACP 主会话模型标识（留空＝对端默认；单一列表填模型名，折叠分组填 提供商/模型）。"""
     compat_mode: bool = Field(False, alias="agent_acp_compat_mode")
     compat_include: list[CompatField] = Field(default_factory=lambda: list(COMPAT_FIELDS), alias="agent_acp_compat_include")
 
@@ -49,8 +47,6 @@ class Config(BaseModel):
     agent_memory_embedding_cache_dir: str = Field("", alias="agent_memory_embedding_cache_dir")
     agent_aux_model: str = Field("", alias="agent_aux_model")
     """AGENT_AUX_MODEL：内部辅助轻量模型标识，统一供记忆抽取与 L2 智能审批等可选功能共用。"""
-    agent_memory_extract_model: str = Field("", alias="agent_memory_extract_model")
-    """AGENT_MEMORY_EXTRACT_MODEL：历史兼容别名；优先读取 AGENT_AUX_MODEL。"""
     agent_memory_cross_scope_enabled: bool = Field(False, alias="agent_memory_cross_scope_enabled")
     """AGENT_MEMORY_CROSS_SCOPE_ENABLED：允许用户跨群聊／私聊召回本人名下的 shareable 非隐私事实（默认关闭）。"""
 
@@ -70,7 +66,7 @@ class Config(BaseModel):
         if self.agent_acp_backend is None:
             if (self.agent_acp_url or self.agent_acp_bearer.get_secret_value()
                     or self.agent_acp_argv or self.agent_acp_env or self.agent_acp_elicitation_form
-                    or self.agent_acp_model or self.agent_acp_agent
+                    or self.agent_acp_model
                     or self.agent_memory_enabled or self.agent_mcp_enabled):
                 raise ValueError("AGENT_ACP_BACKEND is required when ACP or its services are configured")
             return self
@@ -87,20 +83,18 @@ class Config(BaseModel):
             if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or "\x00" in v.get_secret_value()
                    for k, v in self.agent_acp_env.items()):
                 raise ValueError("Invalid AGENT_ACP_ENV entry")
+            if "\x00" in self.agent_acp_model:
+                raise ValueError("AGENT_ACP_MODEL must not contain NUL")
             if self.agent_acp_backend == "agy_stdio":
                 if self.agent_acp_elicitation_form:
                     # AGY 1.5.27 不广告 elicitation/form 能力：开启就是误导运行期。
                     raise ValueError("agy_stdio does not support AGENT_ACP_ELICITATION_FORM")
-                if "\x00" in self.agent_acp_model or "\x00" in self.agent_acp_agent:
-                    # AGENT_ACP_AGENT 最终进 subprocess argv：NUL 无法传给 execve。
-                    raise ValueError("AGENT_ACP_MODEL / AGENT_ACP_AGENT must not contain NUL")
                 return self
-            if self.agent_acp_model or self.agent_acp_agent:
-                raise ValueError("AGENT_ACP_MODEL / AGENT_ACP_AGENT require AGENT_ACP_BACKEND=agy_stdio")
             return self
-        if (self.agent_acp_argv or self.agent_acp_env or self.agent_acp_elicitation_form
-                or self.agent_acp_model or self.agent_acp_agent):
+        if self.agent_acp_argv or self.agent_acp_env or self.agent_acp_elicitation_form:
             raise ValueError("ACP stdio options require AGENT_ACP_BACKEND=standard_stdio or agy_stdio")
+        if "\x00" in self.agent_acp_model:
+            raise ValueError("AGENT_ACP_MODEL must not contain NUL")
         path = "/acp"
         try:
             url = urlsplit(self.agent_acp_url)
@@ -123,12 +117,9 @@ class Config(BaseModel):
 
 
 def resolve_aux_model(cfg: Config | None = None) -> str:
-    """读取内部辅助轻量模型标识：优先 AGENT_AUX_MODEL，缺省回退旧键 AGENT_MEMORY_EXTRACT_MODEL。"""
+    """读取内部辅助轻量模型标识（AGENT_AUX_MODEL；留空跟随对端默认）。"""
     target = plugin_config if cfg is None else cfg
-    primary = str(getattr(target, "agent_aux_model", "") or "").strip()
-    if primary:
-        return primary
-    return str(getattr(target, "agent_memory_extract_model", "") or "").strip()
+    return str(getattr(target, "agent_aux_model", "") or "").strip()
 
 
 plugin_config = get_plugin_config(Config)

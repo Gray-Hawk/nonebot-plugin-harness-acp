@@ -156,12 +156,14 @@ class ProductionHost:
             options['connect'] = connection_factory(
                 config.agent_acp_argv, config.agent_acp_cwd,
                 {k: v.get_secret_value() for k, v in config.agent_acp_env.items()},
-                model=config.agent_acp_model, agent=config.agent_acp_agent,
+                model=config.agent_acp_model,
                 mcp_server=mcp_server, mcp_tools=sorted(NBMCP_TOOL_NAMES),
             )
         elif self.backend == 'standard' and (config.agent_acp_elicitation_form or mcp_server is not None):
             options['standard_connect'] = partial(V2Client.connect, elicitation_form=config.agent_acp_elicitation_form,
                                                   mcp_server=mcp_server)
+        if self.backend != 'agy_stdio' and config.agent_acp_model:
+            options['model'] = config.agent_acp_model
         self.candidate = Candidate(config.agent_acp_url, config.agent_acp_cwd,
                                    config.agent_api_timeout, bearer, **options)
         self.mcp_server = mcp_server

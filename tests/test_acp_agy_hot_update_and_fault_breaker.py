@@ -555,7 +555,6 @@ class TestFaultBreakerAndMasterAlerts(unittest.IsolatedAsyncioTestCase):
                 agent_acp_env={},
                 agent_acp_argv=[],
                 agent_acp_model="",
-                agent_acp_agent="",
                 agent_acp_elicitation_form=False,
                 agent_mcp_enabled=False,
                 agent_mcp_host="127.0.0.1",

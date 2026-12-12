@@ -96,8 +96,9 @@ class AgyAdapterCase(unittest.IsolatedAsyncioTestCase):
         self.workspace = workspace
         self.trace = workspace / 'wire.ndjson'
         self.scenario = scenario or self.scenario
+        extra_argv = list(options.pop('extra_argv', ()))
         return Config(agent_acp_backend='agy_stdio',
-                      agent_acp_argv=[sys.executable, '-B', str(PEER), self.scenario, str(self.trace)],
+                      agent_acp_argv=[sys.executable, '-B', str(PEER), self.scenario, str(self.trace), *extra_argv],
                       agent_acp_cwd=str(workspace), agent_api_timeout=options.pop('timeout', 2), **options)
 
     def make_client(self, scenario=None, **options):
@@ -891,7 +892,7 @@ class HostTests(AgyAdapterCase):
         route = ('milky', True, '1', None)
         key = manager.get_session_key(*route)
         with patch.dict('os.environ', {'AGENT_API_TOKEN': 'nb-secret-should-not-leak'}):
-            host = self.host('custom-agent-no-compact', agent_acp_agent='custom-agent', agent_acp_model='gemini-4-neon')
+            host = self.host('custom-agent-no-compact', extra_argv=['--agent', 'custom-agent'], agent_acp_model='gemini-4-neon')
             stub, record_file = self._write_headless_compact_stub(mode='ok')
             await host.candidate.chat(session_key=key, content='hi', system_prompt='policy',
                                       idempotency_key='k1')
@@ -940,7 +941,7 @@ class HostTests(AgyAdapterCase):
 
     async def test_custom_agent_prefers_native_acp_compact_when_advertised(self):
         """若未来对端在 --agent 下已广告 compact，优先走原生 ACP 路径，不额外起 headless 子进程。"""
-        host = self.host('compact', agent_acp_agent='custom-agent')
+        host = self.host('compact', extra_argv=['--agent=custom-agent'])
         stub, record_file = self._write_headless_compact_stub(mode='ok')
         await host.candidate.chat(session_key='local', content='hi', system_prompt='policy',
                                   idempotency_key='k1')
@@ -964,7 +965,7 @@ class HostTests(AgyAdapterCase):
                 manager = self.store_manager()
                 route = ('milky', True, '1', None)
                 key = manager.get_session_key(*route)
-                host = self.host('custom-agent-no-compact', agent_acp_agent='custom-agent')
+                host = self.host('custom-agent-no-compact', extra_argv=['--agent', 'custom-agent'])
                 stub, _ = self._write_headless_compact_stub(mode=mode)
                 await host.candidate.chat(session_key=key, content='hi', system_prompt='policy',
                                           idempotency_key=f'k1-{mode}')
@@ -1511,6 +1512,13 @@ class SandboxTests(AgyAdapterCase):
     def test_agent_flag_appended_only_when_configured(self):
         self.assertEqual(sandbox.build_acp_args(('acp',), ''), ('acp',))
         self.assertEqual(sandbox.build_acp_args(('acp',), 'normi'), ('acp', '--agent', 'normi'))
+        self.assertEqual(sandbox.build_acp_args(('acp', '--agent', 'normi'), 'normi'), ('acp', '--agent', 'normi'))
+        self.assertEqual(sandbox.extract_agent_name(('acp', '--agent', 'normi')), 'normi')
+        self.assertEqual(sandbox.extract_agent_name(('acp', '--agent=normi')), 'normi')
+        self.assertEqual(sandbox.strip_agent_args(('acp', '--agent', 'normi', '--process-per-session')),
+                         ('acp', '--process-per-session'))
+        self.assertEqual(sandbox.strip_agent_args(('acp', '--agent=normi', '--process-per-session')),
+                         ('acp', '--process-per-session'))
 
 
 class ExtractionTests(AgyAdapterCase):
@@ -1566,8 +1574,8 @@ class ExtractionTests(AgyAdapterCase):
         self.assertEqual(caught.exception.code, 'extract_close_unsupported')
 
     async def test_extract_factory_does_not_carry_chat_agent(self):
-        """配置了聊天人格也绝不进独立抽取的进程 argv（真实启动参数，不是本地字段）。"""
-        config = self.config('json', agent_acp_agent='normi')
+        """AGENT_ACP_ARGV 里带了聊天人格 --agent 也绝不进独立抽取的进程 argv。"""
+        config = self.config('json', extra_argv=['--agent', 'normi'])
         candidate = internal_task.standard_candidate(config, 5)
         self.addAsyncCleanup(candidate.close)
         await candidate._connection()
@@ -1576,8 +1584,8 @@ class ExtractionTests(AgyAdapterCase):
         # 与 `_ensure_started` 完全同一条 argv 构造：--agent 缺席即真的不传给 agy。
         launched = sandbox.build_acp_args(client._effective_cli_args, client._agent)
         self.assertNotIn('--agent', launched)
-        # 同一构造在聊天链路上仍然保留人格（正对照，证明断言不是永远为真）。
-        self.assertIn('--agent', sandbox.build_acp_args(('acp',), 'normi'))
+        # 同一构造在聊天链路上保留人格（正对照，证明断言不是永远为真）。
+        self.assertIn('--agent', sandbox.build_acp_args(('acp', '--agent', 'normi'), 'normi'))
 
 
 def _reply(value):
@@ -1590,24 +1598,32 @@ class ConfigGateTests(unittest.TestCase):
     def test_backend_and_templates(self):
         keys = {entry[0]: entry for entry in config_templates.ENV_SPEC}
         self.assertIn('AGENT_ACP_MODEL', keys)
-        self.assertIn('AGENT_ACP_AGENT', keys)
+        self.assertIn('AGENT_AUX_MODEL', keys)
+        self.assertNotIn('AGENT_ACP_AGENT', keys)
+        self.assertNotIn('AGENT_MEMORY_EXTRACT_MODEL', keys)
         self.assertIn('agy_stdio', ' '.join(keys['AGENT_ACP_BACKEND'][3]))
         self.assertIn('agy_stdio', ' '.join(keys['AGENT_ACP_ARGV'][3]))
 
     def test_config_validation_for_agy(self):
-        base = dict(agent_acp_backend='agy_stdio', agent_acp_argv=['/bin/true', 'acp'],
+        base = dict(agent_acp_backend='agy_stdio', agent_acp_argv=['/bin/true', 'acp', '--agent', 'persona'],
                     agent_acp_cwd='/tmp')
-        config = Config(**base, agent_acp_model='gemini-4-neon', agent_acp_agent='persona')
-        self.assertEqual((config.agent_acp_model, config.agent_acp_agent),
-                         ('gemini-4-neon', 'persona'))
+        config = Config(**base, agent_acp_model='gemini-4-neon')
+        self.assertEqual(config.agent_acp_model, 'gemini-4-neon')
         with self.assertRaisesRegex(ValueError, 'AGENT_ACP_ARGV'):
             Config(agent_acp_backend='agy_stdio', agent_acp_cwd='/tmp')
         with self.assertRaisesRegex(ValueError, 'does not use AGENT_ACP_URL'):
             Config(**base, agent_acp_url='ws://127.0.0.1:1/acp')
-        with self.assertRaisesRegex(ValueError, 'AGENT_ACP_MODEL'):
+        # AGENT_ACP_MODEL 对全部 ACP 后端开放。
+        self.assertEqual(
             Config(agent_acp_backend='standard_stdio', agent_acp_argv=['/bin/true'],
-                   agent_acp_cwd='/tmp', agent_acp_model='x')
-        # standard／standard_stdio 的语义不变。
+                   agent_acp_cwd='/tmp', agent_acp_model='prov/model-a').agent_acp_model,
+            'prov/model-a',
+        )
+        self.assertEqual(
+            Config(agent_acp_backend='standard', agent_acp_url='ws://127.0.0.1:1/acp',
+                   agent_acp_model='model-b').agent_acp_model,
+            'model-b',
+        )
         self.assertEqual(Config(agent_acp_backend='standard',
                                 agent_acp_url='ws://127.0.0.1:1/acp').agent_acp_cwd, '/')
         with self.assertRaisesRegex(ValueError, 'AGENT_ACP_BACKEND'):
@@ -1616,19 +1632,15 @@ class ConfigGateTests(unittest.TestCase):
     def test_config_rejects_model_without_backend(self):
         with self.assertRaisesRegex(ValueError, 'AGENT_ACP_BACKEND'):
             Config(agent_acp_model='gemini-4-neon')
-        with self.assertRaisesRegex(ValueError, 'AGENT_ACP_BACKEND'):
-            Config(agent_acp_agent='normi')
 
     def test_config_rejects_elicitation_form_for_agy(self):
         with self.assertRaisesRegex(ValueError, 'AGENT_ACP_ELICITATION_FORM'):
             Config(agent_acp_backend='agy_stdio', agent_acp_argv=['/bin/true', 'acp'],
                    agent_acp_cwd='/tmp', agent_acp_elicitation_form=True)
 
-    def test_config_rejects_nul_in_model_or_agent(self):
+    def test_config_rejects_nul_in_model(self):
         base = dict(agent_acp_backend='agy_stdio', agent_acp_argv=['/bin/true', 'acp'],
                     agent_acp_cwd='/tmp')
-        with self.assertRaisesRegex(ValueError, 'NUL'):
-            Config(**base, agent_acp_agent='nor\x00mi')
         with self.assertRaisesRegex(ValueError, 'NUL'):
             Config(**base, agent_acp_model='gemini\x00x')
 

@@ -42,23 +42,21 @@ def _tool_params(*, name: str, kind: str = "", raw_input: dict | None = None, ti
 
 
 class TestAuxModelAndConfig(unittest.TestCase):
-    def test_resolve_aux_model_prefers_new_key_with_legacy_fallback(self) -> None:
+    def test_resolve_aux_model_reads_agent_aux_model(self) -> None:
         cfg_new = Config(
             agent_acp_backend="standard",
             agent_acp_url="ws://127.0.0.1:9999/acp",
             agent_aux_model="aux-fast-1",
-            agent_memory_extract_model="legacy-extract-1",
         )
         self.assertEqual(resolve_aux_model(cfg_new), "aux-fast-1")
         self.assertEqual(config_from_plugin_config(cfg_new).extract_model, "aux-fast-1")
 
-        cfg_legacy = Config(
+        cfg_empty = Config(
             agent_acp_backend="standard",
             agent_acp_url="ws://127.0.0.1:9999/acp",
-            agent_memory_extract_model="legacy-extract-1",
         )
-        self.assertEqual(resolve_aux_model(cfg_legacy), "legacy-extract-1")
-        self.assertEqual(config_from_plugin_config(cfg_legacy).extract_model, "legacy-extract-1")
+        self.assertEqual(resolve_aux_model(cfg_empty), "")
+        self.assertEqual(config_from_plugin_config(cfg_empty).extract_model, "")
 
     def test_permission_preview_supports_agy_pascal_case_fields(self) -> None:
         cmd_params = _tool_params(

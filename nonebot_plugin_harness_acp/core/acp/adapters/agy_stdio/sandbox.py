@@ -136,9 +136,34 @@ def append_workspace_notice(system_prompt: str, shell_workspace: Path) -> str:
     return f"{text}\n\n{notice}" if text else notice
 
 
+def extract_agent_name(args: Sequence[str]) -> str:
+    """从 ``AGENT_ACP_ARGV`` 中解析 ``--agent <name>`` 或 ``--agent=<name>``。"""
+    return _option_value(args, "--agent").strip()
+
+
+def strip_agent_args(args: Sequence[str]) -> tuple[str, ...]:
+    """从 argv 中剥离 ``--agent <name>`` 与 ``--agent=<name>``（独立辅助任务用）。"""
+    items = list(args)
+    out: list[str] = []
+    idx = 0
+    while idx < len(items):
+        item = items[idx]
+        if item == "--agent":
+            idx += 2
+            continue
+        if item.startswith("--agent="):
+            idx += 1
+            continue
+        out.append(item)
+        idx += 1
+    return tuple(out)
+
+
 def build_acp_args(cli_args: Sequence[str], agent: str) -> tuple[str, ...]:
-    """命令行尾部的 ``--agent <name>``：空串保持官方默认 agent。"""
+    """命令行尾部的 ``--agent <name>``：已存在或为空串时保持原参数不重复追加。"""
     args = tuple(cli_args)
+    if extract_agent_name(args):
+        return args
     name = (agent or "").strip()
     if not name:
         return args

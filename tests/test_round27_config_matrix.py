@@ -273,13 +273,13 @@ class SettingsMatrix(unittest.TestCase):
         defaults = Config(**BASE)
         self.assertEqual(defaults.agent_memory_embedding_model, 'BAAI/bge-small-zh-v1.5')
         self.assertEqual(defaults.agent_memory_embedding_cache_dir, '')
-        self.assertEqual(defaults.agent_memory_extract_model, '')
+        self.assertEqual(defaults.agent_aux_model, '')
         custom = Config(**BASE, agent_memory_embedding_model='BAAI/bge-m3',
                         agent_memory_embedding_cache_dir='/srv/fastembed-cache',
-                        agent_memory_extract_model='extract-model')
+                        agent_aux_model='extract-model')
         self.assertEqual(custom.agent_memory_embedding_model, 'BAAI/bge-m3')
         self.assertEqual(custom.agent_memory_embedding_cache_dir, '/srv/fastembed-cache')
-        self.assertEqual(custom.agent_memory_extract_model, 'extract-model')
+        self.assertEqual(custom.agent_aux_model, 'extract-model')
         with self.assertRaises(ValueError):
             Config(**BASE, agent_mcp_enabled=True, agent_mcp_port='not-a-port')
 

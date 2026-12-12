@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .candidate import Candidate, CandidateFailed, CandidateRefusal
 from .rpc import ACPError
+from .session import ModelSelectionError, apply_session_model
 
 
 class IndependentTaskUnsupported(CandidateRefusal):
@@ -28,8 +29,9 @@ def standard_candidate(config, timeout):
         # 独立记忆抽取复用同一个 AGY 适配器工厂，不回退 HTTP chat。
         # 这里**不传** agent：抽取是一次性纯 JSON 任务，不能带聊天人设（--agent 会把
         # § 信封与人格规则注入，导致 JSON 解析失败）。
-        from .adapters.agy_stdio import connection_factory
-        connect = connection_factory(config.agent_acp_argv, config.agent_acp_cwd,
+        from .adapters.agy_stdio import connection_factory, sandbox
+        clean_argv = (config.agent_acp_argv[0], *sandbox.strip_agent_args(config.agent_acp_argv[1:])) if config.agent_acp_argv else ()
+        connect = connection_factory(clean_argv, config.agent_acp_cwd,
                                      {k: v.get_secret_value() for k, v in config.agent_acp_env.items()})
         return Candidate('', config.agent_acp_cwd, timeout, '', connect=connect)
     if config.agent_acp_backend == 'standard':
@@ -57,36 +59,12 @@ async def independent_session(config, timeout, *, model=''):
         candidate._session_ids[key] = sid
         candidate._system_prompts[key] = ''
         if model:
-            if agy_model:
-                assert extension is not None
-                # AGY：模型名只从当次 session/new 广告的 models.availableModels 校验，
-                # 空广告与未广告模型都由适配器 fail-closed（不猜、不静默跳过）。
-                from .adapters.agy_stdio.client import ModelSelectionUnsupported, ModelUnavailable
-                try:
-                    await extension.set_model(sid, model)
-                except ModelSelectionUnsupported as exc:
-                    raise IndependentTaskUnsupported('extract_model_selection_unsupported',
-                                                     str(exc)) from None
-                except ModelUnavailable as exc:
-                    raise IndependentTaskUnsupported('extract_model_unavailable',
-                                                     str(exc)) from None
-            else:
-                assert callable(select)
-                matches = [o for o in wire.sessions[sid].config_options if isinstance(o, dict)
-                           and o.get('category') == 'model' and o.get('type') == 'select']
-                if len(matches) != 1:
-                    raise IndependentTaskUnsupported('extract_model_selection_unsupported',
-                                                     'session did not advertise a unique model selector')
-                option = matches[0]
-                if option.get('currentValue') != model:
-                    if model not in {o.get('value') for o in option.get('options', []) if isinstance(o, dict)}:
-                        raise IndependentTaskUnsupported('extract_model_unavailable',
-                                                         'session did not advertise the configured extraction model')
-                    selected = await select(sid, option['configId'], model)
-                    if not any(isinstance(o, dict) and o.get('configId') == option['configId']
-                               and o.get('currentValue') == model for o in selected):
-                        raise IndependentTaskUnsupported('extract_model_unavailable',
-                                                         'session did not confirm the configured extraction model')
+            try:
+                await apply_session_model(wire, sid, model)
+            except ModelSelectionError as exc:
+                code = ('extract_model_selection_unsupported' if exc.reason == 'unsupported'
+                        else 'extract_model_unavailable')
+                raise IndependentTaskUnsupported(code, str(exc)) from None
         yield candidate, key
     finally:
         try:
@@ -168,32 +146,12 @@ class AuxSessionPool:
             candidate._session_ids[aux_key] = sid
             candidate._system_prompts[aux_key] = ''
             if model:
-                if agy_model:
-                    assert extension is not None
-                    from .adapters.agy_stdio.client import ModelSelectionUnsupported, ModelUnavailable
-                    try:
-                        await extension.set_model(sid, model)
-                    except ModelSelectionUnsupported as exc:
-                        raise IndependentTaskUnsupported('aux_model_selection_unsupported', str(exc)) from None
-                    except ModelUnavailable as exc:
-                        raise IndependentTaskUnsupported('aux_model_unavailable', str(exc)) from None
-                else:
-                    assert callable(select)
-                    matches = [o for o in wire.sessions[sid].config_options if isinstance(o, dict)
-                               and o.get('category') == 'model' and o.get('type') == 'select']
-                    if len(matches) != 1:
-                        raise IndependentTaskUnsupported('aux_model_selection_unsupported',
-                                                         'session did not advertise a unique model selector')
-                    option = matches[0]
-                    if option.get('currentValue') != model:
-                        if model not in {o.get('value') for o in option.get('options', []) if isinstance(o, dict)}:
-                            raise IndependentTaskUnsupported('aux_model_unavailable',
-                                                             'session did not advertise the configured aux model')
-                        selected = await select(sid, option['configId'], model)
-                        if not any(isinstance(o, dict) and o.get('configId') == option['configId']
-                                   and o.get('currentValue') == model for o in selected):
-                            raise IndependentTaskUnsupported('aux_model_unavailable',
-                                                             'session did not confirm the configured aux model')
+                try:
+                    await apply_session_model(wire, sid, model)
+                except ModelSelectionError as exc:
+                    code = ('aux_model_selection_unsupported' if exc.reason == 'unsupported'
+                            else 'aux_model_unavailable')
+                    raise IndependentTaskUnsupported(code, str(exc)) from None
             return _AuxEntry(
                 candidate=candidate, aux_key=aux_key, sid=sid, model=model, last_used=time.monotonic()
             )

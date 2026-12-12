@@ -52,6 +52,7 @@ from ..core.fault_breaker import (
     format_private_fault_reply,
     group_fault_breaker,
     is_circuit_breaking_fault,
+    is_opaque_upstream_failure,
     notify_masters_fault,
 )
 from ..core.misc_config import load_misc_config
@@ -143,7 +144,8 @@ async def _handle_transport_fault(
     code = getattr(result, "transport_error_code", None)
     detail = str(getattr(result, "transport_error_detail", "") or "")
     if not is_circuit_breaking_fault(code, detail):
-        return False
+        if not (is_opaque_upstream_failure(code, detail) and group_fault_breaker.record_opaque_failure()):
+            return False
     first_trip = group_fault_breaker.trip(
         adapter_name=adapter_name,
         group_id=None if is_private else group_id,
@@ -197,6 +199,7 @@ async def _maybe_auto_recover_group_fault(
     delivery_generation: int,
 ) -> None:
     """显式主人在私聊跑通一轮正常对话后，自动解除群聊故障熔断并附带恢复提醒。"""
+    group_fault_breaker.note_success()
     if not is_private or not group_fault_breaker.is_tripped():
         return
     if not strict_master_allowed(adapter_name, user_id):

@@ -55,6 +55,16 @@ _HARD_FAULT_CODES = frozenset({400, 401, 402, 403, 404, 422, -32600, -32601, -32
 _TRANSIENT_CODES = frozenset({408, 429, 502, 503, 504, 529, -32800})
 
 _MAX_DETAIL_CHARS = 400
+# 对端仅返回无错误码、无细节的 stopReason="error"（CandidateFailed(None)）时，
+# 窗口内连续出现达到阈值即视为持续性上游故障触发熔断，避免单次瞬时抖动误关群聊。
+OPAQUE_UPSTREAM_ERROR_DETAIL = "ACP foreground work failed"
+OPAQUE_FAULT_STREAK_THRESHOLD = 2
+OPAQUE_FAULT_WINDOW_SEC = 120.0
+
+
+def is_opaque_upstream_failure(code: int | None, detail: str) -> bool:
+    """判定是否为对端隐藏具体错误码与文案的无细节上游执行失败。"""
+    return code is None and (detail or "").strip() == OPAQUE_UPSTREAM_ERROR_DETAIL
 
 
 def is_circuit_breaking_fault(code: int | None, detail: str) -> bool:
@@ -105,9 +115,25 @@ class GroupFaultBreaker:
         self._error_detail: str = ""
         self._source_adapter: str = ""
         self._source_group_id: str | None = None
+        self._opaque_fail_count: int = 0
+        self._opaque_fail_at: float = 0.0
 
     def is_tripped(self) -> bool:
         return self._tripped
+
+    def record_opaque_failure(self, *, now: float | None = None) -> bool:
+        """记录一次无细节上游执行失败；在时间窗口内连续达到阈值时返回 True。"""
+        ts = time.monotonic() if now is None else float(now)
+        if self._opaque_fail_at > 0.0 and (ts - self._opaque_fail_at) > OPAQUE_FAULT_WINDOW_SEC:
+            self._opaque_fail_count = 0
+        self._opaque_fail_count += 1
+        self._opaque_fail_at = ts
+        return self._opaque_fail_count >= OPAQUE_FAULT_STREAK_THRESHOLD
+
+    def note_success(self) -> None:
+        """任一轮正常完成后清零连续无细节失败计数（不解除已触发的熔断态）。"""
+        self._opaque_fail_count = 0
+        self._opaque_fail_at = 0.0
 
     def snapshot(self) -> FaultSnapshot:
         return FaultSnapshot(
@@ -140,6 +166,8 @@ class GroupFaultBreaker:
 
     def reset(self) -> bool:
         """解除熔断态；原本处于熔断时返回 True，原本正常返回 False。"""
+        self._opaque_fail_count = 0
+        self._opaque_fail_at = 0.0
         if not self._tripped:
             return False
         self._tripped = False

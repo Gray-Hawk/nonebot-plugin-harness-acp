@@ -236,8 +236,8 @@ class AgyStdioClient:
         self._cli_path = cli_path or "agy"
         self._cli_args = tuple(DEFAULT_ACP_ARGS if cli_args is None else cli_args)
         self._model = (model or "").strip()
-        # 交互 /agents 的选择不跨进程生效；只能用官方命令行参数显式指定。
-        self._agent = (agent or "").strip()
+        # 交互 /agents 的选择不跨进程生效；优先取显式入参，否则直接从 AGENT_ACP_ARGV 的 --agent 解析。
+        self._agent = (agent or "").strip() or sandbox.extract_agent_name(self._cli_args)
         self._workspace = Path(workspace)
         self._env_overrides = dict(env_overrides or {})
         # 子进程环境＝最小白名单＋AGENT_ACP_ENV；agy 的 settings／沙箱工作区据此定位

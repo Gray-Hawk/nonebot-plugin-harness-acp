@@ -91,7 +91,7 @@ AGENT_ACP_ENV='{"HOME":"/path/to/agent-home"}'
 - **摘要回采与抽取**：优先使用已完成的标准 ACP v2 摘要；没有可用摘要时，从 NB 自己的已提交消息回采。抽取使用独立标准 ACP 会话，不继承聊天工具；事实统一保存到 NB MemoryService。
 - **本机管理 CLI**：wheel 附带 `agent-memory`（见 [cli.py](nonebot_plugin_harness_acp/cli.py)、[memory/cli.py](nonebot_plugin_harness_acp/memory/cli.py)、[memory/admin.py](nonebot_plugin_harness_acp/memory/admin.py)），通过同机 Unix socket（不监听 TCP，目录 `0700`、socket `0600`）访问运行中的 NoneBot2 进程，须用有权限的本机账号执行。默认 socket 在 `<localstore 插件数据目录>/memory/long_term/admin.sock`；非默认目录须通过 `--socket` 或 `AGENT_MEMORY_SOCKET` 指定。
 
-| 协商结果 | 未指定抽取模型 | 设置 `AGENT_MEMORY_EXTRACT_MODEL` |
+| 协商结果 | 未指定辅助模型 | 设置 `AGENT_AUX_MODEL` |
 |---|---|---|
 | stdio v1，未广告 `session/close` | 跳过抽取 | 跳过抽取 |
 | stdio v1，广告 `session/close` | 使用对端默认模型 | 当前 v1 适配器不支持 `set_config_option`，跳过抽取 |
