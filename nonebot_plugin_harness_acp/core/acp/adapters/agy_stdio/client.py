@@ -291,6 +291,7 @@ class AgyStdioClient:
         self._live: dict[str, str] = {}
         self._sid_of_live: dict[str, str] = {}
         self._hashes: dict[str, str] = {}
+        self._system_prompts: dict[str, str] = {}
         self._models: dict[str, str] = {}
         self._cwds: dict[str, str] = {}
         self._commands_events: dict[str, asyncio.Event] = {}
@@ -996,11 +997,11 @@ class AgyStdioClient:
         return self._live.get(sid, sid)
 
     def system_prompt_digest(self, sid: str) -> str:
-        """本会话实际追加过的系统提示哈希（持久化用它判断要不要再发一次）。"""
+        """本会话实际应用过的系统提示哈希（供持久化记录与审计）。"""
         return self._hashes.get(sid, "")
 
     def remember_system_digest(self, sid: str, digest: str) -> None:
-        """跨重启恢复时把持久化的哈希装回来：同提示词不再重复 append。"""
+        """跨重启恢复时把持久化的哈希装回来，保持摘要表与持久化状态一致。"""
         if digest:
             self._hashes[sid] = str(digest)
 
@@ -1078,6 +1079,7 @@ class AgyStdioClient:
         self._sid_of_live.pop(sid, None)
         self._retired.pop(sid, None)
         self._hashes.pop(sid, None)
+        self._system_prompts.pop(sid, None)
         self._models.pop(sid, None)
         self._cwds.pop(sid, None)
         self._commands_events.pop(sid, None)
@@ -1100,7 +1102,14 @@ class AgyStdioClient:
         if old == new:
             return
         self.sessions.pop(old, None)
-        for table in (self._hashes, self._models, self._mcp_tokens, self._cwds, self._commands_events):
+        for table in (
+            self._hashes,
+            self._system_prompts,
+            self._models,
+            self._mcp_tokens,
+            self._cwds,
+            self._commands_events,
+        ):
             if old in table:
                 table[new] = table.pop(old)
         self._control_turns.pop(old, None)
@@ -1176,6 +1185,10 @@ class AgyStdioClient:
             live, _result, text, _session = await self._create_live_session(cwd, system_prompt, mcp_bearer)
         sid = live
         self._hashes[sid] = system_prompt_hash(text) if text else ''
+        if text:
+            self._system_prompts[sid] = text
+        else:
+            self._system_prompts.pop(sid, None)
         self._cwds[sid] = cwd
         if mcp_bearer is not None:
             self._mcp_tokens[sid] = mcp_bearer
@@ -1206,10 +1219,10 @@ class AgyStdioClient:
         prompt_text = system_prompt_text(system_prompt)
         text = sandbox.append_workspace_notice(prompt_text, self._sandbox_shell) if prompt_text else ""
         prompt_hash = system_prompt_hash(text) if text else ''
-        changed = bool(text) and self._hashes.get(sid) != prompt_hash
         params: dict[str, Any] = {"sessionId": live, "cwd": cwd, "mcpServers": self._mcp_servers(mcp_bearer)}
-        if changed:
-            # 标准 ACP systemPrompt 字段不生效；扩展只在变化时追加，避免叠加多份。
+        if text:
+            # 标准 ACP systemPrompt 字段不生效；AGY 的 append 扩展仅驻留于活会话，
+            # 跨进程或 session/close 后不持久化且重传时直接覆写不叠加，resume 必带。
             params["_meta"] = {"antigravity": {"systemPrompt": {"append": text}}}
         attached: dict[str, Any] = {}
 
@@ -1258,12 +1271,16 @@ class AgyStdioClient:
             if known:
                 self._migrate_sid(sid, new_live)
             else:
-                # 跨重启 known=False：Candidate 只是把持久化哈希装进 ``_hashes`` 用于
-                # 「不重复 append」；旧上游已确定不存在，迁移不适用，但旧 sid 的哈希
-                # 绝不能残留（否则它会在表里假装一个活代）。
+                # 跨重启 known=False：Candidate 预装的持久化哈希对应旧上游，
+                # 旧上游已确定不存在，清掉旧 sid 残留条目，避免假装活代。
                 self._hashes.pop(sid, None)
+                self._system_prompts.pop(sid, None)
             effective = new_live
             self._hashes[effective] = system_prompt_hash(text) if text else ''
+            if text:
+                self._system_prompts[effective] = text
+            else:
+                self._system_prompts.pop(effective, None)
             self._models[effective] = self._model
             self._cwds[effective] = cwd
             if mcp_bearer is not None:
@@ -1281,8 +1298,9 @@ class AgyStdioClient:
         session = attached.get("session")
         if session is None:
             raise ACPError("session/resume 未登记会话")
-        if changed:
+        if text:
             self._hashes[sid] = prompt_hash
+            self._system_prompts[sid] = text
         self._cwds[sid] = cwd
         if mcp_bearer is not None:
             self._mcp_tokens[sid] = mcp_bearer
@@ -1325,6 +1343,7 @@ class AgyStdioClient:
             self._streaming_turn.pop(sid, None)
         self.sessions.pop(sid, None)
         self._hashes.pop(sid, None)
+        self._system_prompts.pop(sid, None)
         self._models.pop(sid, None)
         self._cwds.pop(sid, None)
         self._commands_events.pop(sid, None)
@@ -1542,8 +1561,12 @@ class AgyStdioClient:
             session.state = "unknown"
             raise ACPError("AGY headless /compact 未生成压缩摘要")
 
-        # 3. 同一 ACP 进程无缝 resume 接回（不重复追加 systemPrompt）。
+        # 3. 同一 ACP 进程无缝 resume 接回：session/close 已释放旧活会话，
+        # 需重挂已缓存的 systemPrompt.append（对端直接覆写，不叠加）。
         params: dict[str, Any] = {"sessionId": live, "cwd": cwd, "mcpServers": self._mcp_servers(mcp_bearer)}
+        cached_prompt = self._system_prompts.get(sid) or ""
+        if cached_prompt:
+            params["_meta"] = {"antigravity": {"systemPrompt": {"append": cached_prompt}}}
         self._commands_events[sid] = asyncio.Event()
 
         def reattach(result: dict) -> None:

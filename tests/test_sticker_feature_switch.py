@@ -167,6 +167,17 @@ class StickerFeatureSwitchTests(unittest.TestCase):
             self.assertEqual([row.id for row in rows], ["ok"])
             fake_logger.warning.assert_not_called()
 
+    def test_sticker_reply_prefers_mcp_library_over_emoji(self) -> None:
+        from nonebot_plugin_harness_acp.core import prompt_protocol
+
+        for protocol_text in (
+            prompt_protocol._PROTOCOL,
+            prompt_protocol.STRICT_PASSIVE_PROTOCOL,
+        ):
+            self.assertIn("推荐用表情回复表情", protocol_text)
+            self.assertIn("用 MCP 工具里的表情库发送，不用 Emoji", protocol_text)
+        self.assertIn("表情指用本 MCP 工具发送的本地表情包，不要用 Emoji 代替", prompt_protocol.STICKER_TOOL_GUIDANCE)
+
 
 if __name__ == "__main__":
     unittest.main()

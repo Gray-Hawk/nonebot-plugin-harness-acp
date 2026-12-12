@@ -155,18 +155,21 @@ class AdapterWireTests(AgyAdapterCase):
         self.assertEqual(len(self.frames('session/new')), 1)
         self.assertEqual(len(self.frames('session/resume')), 1)
 
-    async def test_system_prompt_hash_change_appends_only_on_change(self):
+    async def test_system_prompt_reapplies_on_every_resume_when_non_empty(self):
         client = self.make_client('minimal')
         sid = await self.new(client, system_prompt='A')
         await client.resume_session(sid, str(self.workspace), system_prompt='A')
         resumes = self.frames('session/resume')
-        self.assertNotIn('_meta', resumes[0]['params'])
+        self.assertIn('A', resumes[0]['params']['_meta']['antigravity']['systemPrompt']['append'])
         await client.resume_session(sid, str(self.workspace), system_prompt='B')
         resumes = self.frames('session/resume')
         self.assertIn('B', resumes[1]['params']['_meta']['antigravity']['systemPrompt']['append'])
         await client.resume_session(sid, str(self.workspace), system_prompt='B')
         resumes = self.frames('session/resume')
-        self.assertNotIn('_meta', resumes[2]['params'])
+        self.assertIn('B', resumes[2]['params']['_meta']['antigravity']['systemPrompt']['append'])
+        await client.resume_session(sid, str(self.workspace), system_prompt='')
+        resumes = self.frames('session/resume')
+        self.assertNotIn('_meta', resumes[3]['params'])
 
     async def test_stream_closed_units_and_terminal_fill(self):
         units = []
@@ -927,12 +930,13 @@ class HostTests(AgyAdapterCase):
             self.assertIn('--model', call['argv'])
             self.assertIn('gemini-4-neon', call['argv'])
             self.assertIn('-p=/compact', call['argv'])
-        # 两次压缩各触发一次 session/close 与 session/resume，且 resume 不重复追加 systemPrompt
+        # 两次压缩各触发一次 session/close 与 session/resume，且接回时均重挂已缓存的 systemPrompt
         self.assertEqual(len(self.frames('session/close')), 2)
         resumes = self.frames('session/resume')
         self.assertEqual(len(resumes), 2)
         for frame in resumes:
-            self.assertNotIn('_meta', frame['params'])
+            append = frame['params']['_meta']['antigravity']['systemPrompt']['append']
+            self.assertIn('policy', append)
 
     async def test_custom_agent_prefers_native_acp_compact_when_advertised(self):
         """若未来对端在 --agent 下已广告 compact，优先走原生 ACP 路径，不额外起 headless 子进程。"""
@@ -1235,8 +1239,9 @@ class PersistenceTests(AgyAdapterCase):
         resume, = self.frames('session/resume')
         self.assertEqual(resume['params']['sessionId'], sid)
         self.assertEqual(second.candidate._session_ids[key], sid)
-        # 同提示词不重复追加整份 systemPrompt。
-        self.assertNotIn('_meta', resume['params'])
+        # 跨进程重启后即使提示词哈希未变，resume 必须重挂 systemPrompt 防丢失。
+        append = resume['params']['_meta']['antigravity']['systemPrompt']['append']
+        self.assertIn('policy', append)
 
     async def test_clear_invalidates_binding_and_creates_new_session(self):
         manager, _store = self.manager_for()
